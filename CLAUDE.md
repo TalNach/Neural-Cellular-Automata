@@ -117,4 +117,7 @@ Optional later:
 
 ## Current status
 
-**Current stage:** 0 (not started)
+**Current stage:** 1 done (MVP: CPU Game of Life). Next: Stage 2 (move to GPU).
+
+- Stage 0: Vite 8 + TypeScript 7 project, `base: './'`, GitHub Pages workflow (`.github/workflows/deploy.yml`). **Still to verify:** Pages deploy live (Settings → Pages → Source = GitHub Actions) and the Lively smoke test from `dist/`.
+- Stage 1: `src/cpuLife.ts` (pure `createGrid`, `randomize`, `step`, `resizeGrid`) and `src/main.ts` (2D canvas drawing, 24 px cells with 2 px gap, 10 steps/s, resize keeps state). Settings are constants in `main.ts` until the Stage 3 GUI.
