@@ -88,7 +88,7 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ## Stage 3: interaction and control panel
 
-**Commit:** not yet committed.
+**Commit:** `a1b29c9`, "Add interactive controls for Game of Life" (2026-12-05).
 
 **Goal:** make it playable (draw, erase, zoom, pan, control everything from a panel) while keeping the interface clean and self-explanatory for someone using it for the first time.
 
