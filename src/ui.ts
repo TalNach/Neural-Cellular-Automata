@@ -1,18 +1,20 @@
-// The control panel (lil-gui), keyboard shortcuts, the help card and the
-// "Paused" badge.
+// The control panel (lil-gui), keyboard shortcuts, the help card, the
+// "Paused" badge and the UI scale.
 //
 // lil-gui builds a panel from a plain object: gui.add(obj, 'name', min, max)
 // makes a slider that reads and writes obj.name; if obj.name is a function,
-// it becomes a button.
+// it becomes a button; with a list or {label: value} object instead of
+// min/max, it becomes a dropdown.
 
-import GUI, { type Controller } from 'lil-gui';
+import GUI from 'lil-gui';
 import { MAX_ZOOM, MIN_ZOOM, type View } from './input';
+import { tip, type Rule, type RuleHost } from './rules/rule';
 
 /** Settings the panel edits directly. main.ts reads them every frame. */
 export interface Settings {
+  ruleId: string; // which rule is running
   paused: boolean;
   stepsPerSecond: number;
-  cellSize: number; // CSS px per cell at zoom 1
   brushSize: number; // brush diameter in cells
 }
 
@@ -23,11 +25,11 @@ export interface Stats {
 
 /** Things the panel asks main.ts to do. */
 export interface UIActions {
+  setRule(id: string): boolean; // false if the switch failed (e.g. GPU can't run it)
   stepOnce(): void;
   randomize(): void;
   clear(): void;
   resetView(): void;
-  cellSizeChanged(): void;
   setZoom(zoom: number): void; // zoom around the centre of the screen
 }
 
@@ -45,19 +47,20 @@ function applyUiScale(textSize: number): void {
   document.documentElement.style.setProperty('--ui-scale', String(auto * textSize));
 }
 
-export function createUI(settings: Settings, view: View, stats: Stats, actions: UIActions): void {
-  const gui = new GUI({ title: 'Game of Life' });
+export function createUI(
+  settings: Settings,
+  view: View,
+  stats: Stats,
+  rules: Rule[],
+  ruleHost: RuleHost,
+  actions: UIActions,
+): void {
+  const gui = new GUI({ title: 'Cellular Automata' });
 
   // --- UI size ---
   const uiPrefs = { textSize: Number(localStorage.getItem(TEXT_SIZE_KEY)) || 1 };
   applyUiScale(uiPrefs.textSize);
   window.addEventListener('resize', () => applyUiScale(uiPrefs.textSize));
-
-  /** Add a hover tooltip to a control. */
-  function tip<C extends Controller>(controller: C, text: string): C {
-    controller.domElement.title = text;
-    return controller;
-  }
 
   // --- Pause badge ---
   const badge = document.createElement('div');
@@ -66,15 +69,15 @@ export function createUI(settings: Settings, view: View, stats: Stats, actions: 
   document.body.appendChild(badge);
 
   // --- Help card ---
+  // The title, description and left-drag text change with the rule (see applyRule).
   const help = document.createElement('div');
   help.className = 'help-card';
   help.innerHTML = `
     <button class="help-close" title="Hide help (H)">&times;</button>
-    <h2>Game of Life</h2>
-    <p>Each step, a live cell with 2 or 3 live neighbours survives, a dead cell
-    with exactly 3 comes alive, and every other cell dies.</p>
+    <h2 class="help-title"></h2>
+    <p class="help-rule"></p>
     <table>
-      <tr><td>Left-drag</td><td>Draw live cells</td></tr>
+      <tr><td>Left-drag</td><td class="help-paint"></td></tr>
       <tr><td>Right-drag</td><td>Erase cells</td></tr>
       <tr><td>Mouse wheel</td><td>Zoom in / out</td></tr>
       <tr><td>Middle-drag</td><td>Move the view (it wraps around)</td></tr>
@@ -84,7 +87,8 @@ export function createUI(settings: Settings, view: View, stats: Stats, actions: 
       <tr><td><kbd>0</kbd></td><td>Reset zoom and position</td></tr>
       <tr><td><kbd>H</kbd></td><td>Show / hide this help</td></tr>
     </table>
-    <p class="help-tip">Tip: pause, draw a shape, then press Space to watch it evolve.</p>
+    <p class="help-tip">Tip: pick a rule at the top of the panel. Pause, draw
+    a shape, then press Space to watch it evolve.</p>
   `;
   document.body.appendChild(help);
 
@@ -108,6 +112,22 @@ export function createUI(settings: Settings, view: View, stats: Stats, actions: 
     help: () => setHelpVisible(Boolean(help.hidden)), // hidden -> show, shown -> hide
   };
 
+  // Rule dropdown: {label shown: value stored}.
+  const ruleOptions = Object.fromEntries(rules.map((r) => [r.name, r.id]));
+  let activeRuleId = settings.ruleId;
+  const ruleControl = tip(
+    gui.add(settings, 'ruleId', ruleOptions).name('Rule'),
+    'Which cellular automaton to run. Switching starts a fresh grid.',
+  );
+  ruleControl.onChange((id: string) => {
+    if (actions.setRule(id)) {
+      activeRuleId = id;
+    } else {
+      settings.ruleId = activeRuleId; // switch failed: go back
+    }
+    applyRule();
+  });
+
   const sim = gui.addFolder('Simulation');
   const pauseButton = tip(sim.add(buttons, 'pause'), 'Stop or continue the simulation.');
   const stepButton = tip(
@@ -120,21 +140,29 @@ export function createUI(settings: Settings, view: View, stats: Stats, actions: 
   );
   tip(
     sim.add(stats, 'generation').name('Generation').disable().listen(),
-    'Generations since the last Clear or Randomize.',
+    'Generations since the last Clear, Randomize or preset.',
   );
 
   const grid = gui.addFolder('Grid');
   tip(
-    grid.add(settings, 'cellSize', 1, 64, 1).name('Cell size (px)').onChange(actions.cellSizeChanged),
-    'Size of one cell on screen. Smaller cells = more cells. The current pattern is kept.',
+    grid.add(buttons, 'randomize').name('Randomize  [R]'),
+    'Start again from a random pattern (Lenia: a few random patches).',
   );
-  tip(grid.add(buttons, 'randomize').name('Randomize  [R]'), 'Fill the grid with random cells (30% alive).');
-  tip(grid.add(buttons, 'clear').name('Clear  [C]'), 'Make every cell dead.');
+  tip(grid.add(buttons, 'clear').name('Clear  [C]'), 'Make every cell empty.');
+
+  // One folder per rule with its own settings; only the active rule's is shown.
+  const ruleFolders = new Map<string, GUI>();
+  for (const r of rules) {
+    const folder = gui.addFolder(`${r.name} settings`);
+    r.addControls(folder, ruleHost);
+    ruleFolders.set(r.id, folder);
+  }
 
   const brush = gui.addFolder('Brush');
   tip(
-    brush.add(settings, 'brushSize', 1, 40, 1).name('Size (cells)'),
-    'Brush diameter in cells. Left-drag draws, right-drag erases. The blue tint shows the brush.',
+    brush.add(settings, 'brushSize', 1, 60, 1).name('Size (cells)'),
+    'Brush diameter in cells, for drawing, spraying and erasing. (Lenia\'s creature brush always ' +
+      "places a whole creature.) The blue tint shows what the brush will hit.",
   );
 
   const viewFolder = gui.addFolder('View');
@@ -167,6 +195,18 @@ export function createUI(settings: Settings, view: View, stats: Stats, actions: 
 
   tip(gui.add(buttons, 'help').name('Show / hide help  [H]'), 'Mouse and keyboard controls.');
 
+  /** Show the active rule's folder and help text, and refresh values the switch changed. */
+  function applyRule(): void {
+    const active = rules.find((r) => r.id === settings.ruleId)!;
+    ruleFolders.forEach((folder, id) => folder.show(id === active.id));
+    help.querySelector('.help-title')!.textContent = active.name;
+    help.querySelector('.help-rule')!.textContent = active.helpText;
+    help.querySelector('.help-paint')!.textContent = active.paintLabel;
+    // Speed and brush size were reset to the rule's defaults.
+    gui.controllersRecursive().forEach((c) => c.updateDisplay());
+  }
+  applyRule();
+
   /** Pause or resume, and update everything that shows the state. */
   function togglePause(): void {
     settings.paused = !settings.paused;
@@ -184,6 +224,7 @@ export function createUI(settings: Settings, view: View, stats: Stats, actions: 
     if (e.ctrlKey || e.metaKey || e.altKey) return; // leave browser shortcuts alone
     // Don't steal keys while typing a number into the panel.
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (e.target instanceof HTMLSelectElement) return; // the Rule dropdown uses keys too
 
     const handlers: Record<string, () => void> = {
       ' ': buttons.pause,

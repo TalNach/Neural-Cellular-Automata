@@ -8,7 +8,8 @@ What each stage of the project built, which files changed, and why. The newest s
 | 1 | Game of Life on the CPU | Done |
 | 2 | Game of Life on the GPU (WebGL2) | Done |
 | 3 | Interaction: paint, zoom, pan, control panel | Done |
-| 4 | Lenia rule, then visuals (palettes, trails, glow) | Next |
+| 4a | Lenia rule (and rule modules) | Done |
+| 4b | Visuals: palettes, trails, glow | Next |
 | 5 | Live "Neural" rule editor | Planned |
 | 6 | Wallpaper mode | On hold |
 | 7 | Presets, URL sharing, screenshots | Planned |
@@ -129,7 +130,51 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ---
 
+## Stage 4a: Lenia
+
+**Commit:** not yet committed.
+
+**Goal:** add Lenia, a smooth Game of Life with gliding, lifelike creatures, as a second rule you can switch to. On the way, restructure the code so every rule is a self-contained module, which makes the Neural rule in Stage 5 easy to add.
+
+**Changes:**
+- **Added the rule system** in `src/rules/`:
+  - `rule.ts`: the `Rule` interface every rule fills in (state format, grid sizing, step, starting cells, brush, panel controls), plus the `Brush` type and the `tip()` helper;
+  - `life.ts`: the Game of Life, moved out of `main.ts` and unchanged in behaviour;
+  - `lenia.ts`: Lenia's settings, kernel texture, random patches, and the Orbium creature (preset and stamp).
+- **Added** `src/cpuLenia.ts`: Lenia on the CPU as pure functions (kernel, growth, step). It's the test reference and also builds the real kernel the GPU uses.
+- **Added shaders:**
+  - `lenia.frag`: the Lenia rule (ring convolution, growth, clamp);
+  - `stamp.frag`: places a rotated pattern, for the creature brush.
+- **Changed shaders:**
+  - `display.frag` shows a cell's value as brightness (greys for Lenia; Life looks the same);
+  - `paint.frag` gained a random-noise mode with a GPU hash function.
+- **Changed** `src/gl.ts`: `floatStateSpec()` picks a float texture format the GPU can write (RGBA32F, else RGBA16F, else a clear error) and switches on `EXT_color_buffer_float`. Also `r32fSpec()`.
+- **Rewrote** `src/main.ts` to be rule-agnostic:
+  - `freshGrid` / `regrid` / `loadCells`;
+  - `switchRule`;
+  - the stamp brush (`stampAlong`, spaced while dragging, random rotation);
+  - fixed-size grids that ignore window resizes.
+- **Changed** `src/ui.ts`:
+  - a **Rule** dropdown at the top of the panel;
+  - one settings folder per rule, showing only the active one;
+  - the help card's title, description and left-drag text follow the rule;
+  - Randomize/Clear moved to a general Grid folder.
+- **Lenia controls:** Grid width (128–512), Kernel radius, Growth centre (μ), Growth width (σ), Time step (dt), Brush type (Orbium creature / Random noise), and **Load Orbium**. Every control has a tooltip.
+- **Extended** `src/gpuTest.ts`: `?test=1` now also checks Lenia against the CPU, within 0.006 because the 8-bit readback rounds to 1/255.
+
+**A change from the plan, and why:** the plan said Lenia's brush would spray random noise. A CPU experiment (144 trials of different patch sizes, shapes and strengths with Orbium's settings) showed that noise almost never survives: small patches always faded, and even big ones rarely lasted. So the default Lenia brush now **places Orbium creatures**: a click places one, and dragging places a spaced-out trail facing random directions. The noise brush is still available under Brush type. For the same reason, Randomize uses bigger patches (3 kernel radii wide), the only size that sometimes survives.
+
+**Checked:**
+- `?test=1`: Life PASS (100 steps, exact) and Lenia PASS (10 steps, largest difference 0.002, 32-bit floats).
+- In headless Chrome:
+  - Load Orbium places creatures that survive and glide (still intact after 269 generations);
+  - the creature brush places one Orbium per click and a spaced trail when dragging, and they move off;
+  - changing the grid width keeps the pattern;
+  - switching back to Game of Life works, and the help card updates.
+
+---
+
 ## Coming next
 
-- **Stage 4:** the Lenia rule: smooth, lifelike creatures, with a ring kernel, a Gaussian growth function, sliders, a rule dropdown, the Orbium preset, and a fixed grid size scaled to the screen. After that, visuals: palettes, fading trails and soft glow.
+- **Stage 4b:** visuals: colour palettes (Lenia looks much better in colour), fading trails and soft glow, all in `display.frag`.
 - **Stage 6 (on hold):** wallpaper mode, to be built into the project rather than through Lively. The options will be discussed when we get there.

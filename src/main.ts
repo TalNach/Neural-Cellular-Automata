@@ -1,33 +1,45 @@
 import './style.css';
-import { createGrid, randomize } from './cpuLife';
 import {
   GLError,
   Program,
   createStateBuffer,
+  createTexture,
   deleteStateBuffer,
   getWebGL2,
-  r8Spec,
+  r32fSpec,
   runPass,
   type StateBuffer,
 } from './gl';
 import { runGpuTest } from './gpuTest';
 import { setupInput, wrapView, zoomAt, type View } from './input';
+import { leniaRule } from './rules/lenia';
+import { lifeRule } from './rules/life';
+import type { Rule, RuleHost } from './rules/rule';
 import { createUI, type Settings, type Stats } from './ui';
 import vertexSource from './shaders/fullscreen.vert?raw';
-import lifeSource from './shaders/life.frag?raw';
 import displaySource from './shaders/display.frag?raw';
 import copySource from './shaders/copy.frag?raw';
 import paintSource from './shaders/paint.frag?raw';
+import stampSource from './shaders/stamp.frag?raw';
 
-// Game of Life on the GPU (WebGL2), with mouse painting, zoom/pan and a
-// control panel. The simulation runs in life.frag, drawing in display.frag;
-// this file sets things up, connects input and UI, and runs the loop.
+// Sets everything up, connects input and UI, and runs the loop. The
+// simulation itself lives in the rule modules (src/rules/) and their
+// shaders; this file doesn't know what any rule does, only how to call it.
+
+/** All rules, in the order the Rule dropdown shows them. */
+const RULES: Rule[] = [lifeRule, leniaRule];
 
 const params = new URLSearchParams(window.location.search);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 // --- App state ---
-const settings: Settings = { paused: false, stepsPerSecond: 10, cellSize: 24, brushSize: 3 };
+let rule: Rule = lifeRule;
+const settings: Settings = {
+  ruleId: rule.id,
+  paused: false,
+  stepsPerSecond: rule.defaults.stepsPerSecond,
+  brushSize: rule.defaults.brushSize,
+};
 const view: View = { zoom: 1, offsetX: 0, offsetY: 0 };
 const stats: Stats = { generation: 0 };
 let brushCell: [number, number] | null = null; // brush preview position, or null when hidden
@@ -51,74 +63,134 @@ function describeError(e: unknown): string {
 const canvas = document.getElementById('canvas') as HTMLCanvasElement;
 let gl: WebGL2RenderingContext;
 
-// GPU resources. All of them are rebuilt from scratch if the context is lost.
-let lifeProgram: Program;
+// GPU resources shared by all rules. Rebuilt from scratch if the context is lost.
 let displayProgram: Program;
 let copyProgram: Program;
 let paintProgram: Program;
+let stampProgram: Program;
+// Stamp patterns uploaded as small textures, made once per pattern.
+const patternTextures = new Map<number[][], WebGLTexture>();
 // Ping-pong: each step reads `current` and writes `next`, then they swap.
 let current: StateBuffer | null = null;
 let next: StateBuffer | null = null;
 
-/** Create the shader programs. Called at startup and after a context restore. */
+/** Create the shared programs and let every rule build its own. Startup and context restore. */
 function initGL(): void {
   gl = getWebGL2(canvas);
-  lifeProgram = new Program(gl, vertexSource, lifeSource, 'life.frag');
   displayProgram = new Program(gl, vertexSource, displaySource, 'display.frag');
   copyProgram = new Program(gl, vertexSource, copySource, 'copy.frag');
   paintProgram = new Program(gl, vertexSource, paintSource, 'paint.frag');
+  stampProgram = new Program(gl, vertexSource, stampSource, 'stamp.frag');
+  patternTextures.clear(); // old textures died with the old context
+  RULES.forEach((r) => r.init(gl, vertexSource));
   // Old buffers (if any) died with the old context.
   current = null;
   next = null;
 }
 
-/** How many whole cells fit in the window (at least 1x1, at most the GPU's texture limit). */
-function gridSizeForWindow(): [number, number] {
+/** The rule's wanted grid size, limited to what the GPU allows. */
+function wantedGridSize(): [number, number] {
   const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
-  return [
-    clamp(Math.floor(window.innerWidth / settings.cellSize), 1, maxSize),
-    clamp(Math.floor(window.innerHeight / settings.cellSize), 1, maxSize),
-  ];
+  const [w, h] = rule.gridSize();
+  return [clamp(w, 1, maxSize), clamp(h, 1, maxSize)];
 }
 
-/** Upload a CPU grid as a new state. R8 textures read 255 as 1.0, so alive = 255. */
-function uploadGrid(randomCells: boolean, w: number, h: number): StateBuffer {
-  const grid = createGrid(w, h);
-  if (randomCells) randomize(grid);
-  return createStateBuffer(gl, w, h, [r8Spec(gl)], [grid.cells.map((v) => v * 255)]);
+/** On-screen cell size in CSS px at zoom 1. */
+function cellSize(): number {
+  return rule.cellSize(current ? current.width : 1);
 }
 
-/** Size the canvas and grid to the window. Also runs when the cell size changes. */
-function resize(): void {
-  // Backing store in real device pixels so drawing stays sharp on high-DPI.
+/** Make `next` match `current` in size and format (its contents get overwritten anyway). */
+function matchNext(): void {
+  if (next) deleteStateBuffer(gl, next);
+  next = current ? createStateBuffer(gl, current.width, current.height, [rule.stateSpec()]) : null;
+}
+
+/** Start a brand-new grid for the current rule (random cells). Used at startup and when switching rules. */
+function freshGrid(): void {
+  const [w, h] = wantedGridSize();
+  if (current) deleteStateBuffer(gl, current);
+  current = createStateBuffer(gl, w, h, [rule.stateSpec()], [rule.makeCells(w, h, true)]);
+  matchNext();
+  stats.generation = 0;
+  wrapView(view, w, h);
+  needsDraw = true;
+}
+
+/**
+ * Bring the grid to the rule's wanted size, keeping the cells: copy the old
+ * grid into a new one on the GPU (crop or pad with empty cells, anchored
+ * top-left). No reset.
+ */
+function regrid(): void {
+  if (!current) return freshGrid();
+  const [w, h] = wantedGridSize();
+  if (w === current.width && h === current.height) return;
+  const resized = createStateBuffer(gl, w, h, [rule.stateSpec()]);
+  runPass(gl, copyProgram, resized, { u_src: current.textures[0] });
+  deleteStateBuffer(gl, current);
+  current = resized;
+  matchNext();
+  wrapView(view, w, h);
+  needsDraw = true;
+}
+
+/** Replace every cell with new data in the rule's format (Randomize, Clear, presets). */
+function loadCells(make: (width: number, height: number) => ArrayBufferView): void {
+  if (!current) return;
+  const { width, height } = current;
+  const fresh = createStateBuffer(gl, width, height, [rule.stateSpec()], [make(width, height)]);
+  deleteStateBuffer(gl, current);
+  current = fresh;
+  stats.generation = 0;
+  needsDraw = true;
+}
+
+/** Size the canvas backing store in real device pixels, so drawing stays sharp on high-DPI. */
+function resizeCanvas(): void {
   const dpr = window.devicePixelRatio || 1;
   canvas.width = Math.floor(window.innerWidth * dpr);
   canvas.height = Math.floor(window.innerHeight * dpr);
+  needsDraw = true;
+}
 
-  const [w, h] = gridSizeForWindow();
-  if (!current) {
-    current = uploadGrid(true, w, h); // first start: random cells
-  } else if (w !== current.width || h !== current.height) {
-    // Grid size changed: copy the old cells into a new texture on the GPU
-    // (crop or pad with dead cells, anchored top-left). No reset.
-    const resized = createStateBuffer(gl, w, h, [r8Spec(gl)]);
-    runPass(gl, copyProgram, resized, { u_src: current.textures[0] });
-    deleteStateBuffer(gl, current);
-    current = resized;
-  }
-  // The scratch buffer just needs the right size; its contents get overwritten.
-  if (!next || next.width !== w || next.height !== h) {
-    if (next) deleteStateBuffer(gl, next);
-    next = createStateBuffer(gl, w, h, [r8Spec(gl)]);
-  }
-  wrapView(view, w, h);
+/** Window resized: resize the canvas; rules whose grid follows the window also regrid. */
+function onWindowResize(): void {
+  resizeCanvas();
+  if (!rule.fixedGrid) regrid();
   draw();
 }
 
-/** One Game of Life step, entirely on the GPU. */
+/**
+ * Switch to another rule: new grid in its format, its default speed and
+ * brush, view reset. Returns false (and stays put) if this GPU can't run it.
+ */
+function switchRule(id: string): boolean {
+  const newRule = RULES.find((r) => r.id === id);
+  if (!newRule) return false;
+  try {
+    newRule.stateSpec(); // throws if e.g. float textures aren't supported
+  } catch (e) {
+    showMessage(describeError(e));
+    return false;
+  }
+  if (current) deleteStateBuffer(gl, current);
+  current = null;
+  rule = newRule;
+  settings.ruleId = rule.id;
+  settings.stepsPerSecond = rule.defaults.stepsPerSecond;
+  settings.brushSize = rule.defaults.brushSize;
+  view.zoom = 1;
+  view.offsetX = 0;
+  view.offsetY = 0;
+  freshGrid();
+  return true;
+}
+
+/** One simulation step of the current rule, entirely on the GPU. */
 function simulateStep(): void {
   if (!current || !next) return;
-  runPass(gl, lifeProgram, next, { u_state: current.textures[0] });
+  rule.step(gl, current, next);
   [current, next] = [next, current]; // swap
   stats.generation++;
 }
@@ -126,39 +198,68 @@ function simulateStep(): void {
 /** Paint or erase along a stroke (cell centres), as one GPU pass. */
 function paint(from: [number, number], to: [number, number], alive: boolean): void {
   if (!current || !next) return;
+  const brush = rule.brush();
+  if (alive && brush.kind === 'stamp') return stampAlong(from, to, brush.pattern);
   runPass(gl, paintProgram, next, { u_state: current.textures[0] }, () => {
     paintProgram.setVec2('u_from', from[0], from[1]);
     paintProgram.setVec2('u_to', to[0], to[1]);
     paintProgram.setFloat('u_radius', settings.brushSize * 0.5);
     paintProgram.setFloat('u_value', alive ? 1 : 0);
+    paintProgram.setInt('u_noise', brush.kind === 'noise' ? 1 : 0);
+    paintProgram.setFloat('u_seed', Math.random() * 1000);
   });
   [current, next] = [next, current];
   needsDraw = true;
 }
 
-/** Replace the whole grid with random cells or with all-dead cells. */
-function resetCells(randomCells: boolean): void {
-  if (!current) return;
-  const fresh = uploadGrid(randomCells, current.width, current.height);
-  deleteStateBuffer(gl, current);
-  current = fresh;
-  stats.generation = 0;
+/** The GPU texture for a stamp pattern (rows of values), created on first use. */
+function patternTexture(pattern: number[][]): WebGLTexture {
+  let texture = patternTextures.get(pattern);
+  if (!texture) {
+    const n = pattern.length;
+    texture = createTexture(gl, n, n, r32fSpec(gl), new Float32Array(pattern.flat()));
+    patternTextures.set(pattern, texture);
+  }
+  return texture;
+}
+
+let lastStamp: [number, number] = [0, 0]; // where the last stamp of this drag went
+
+/**
+ * Stamp brush: a click places one pattern; while dragging, place another
+ * each time the mouse has moved a bit more than a pattern's width, so they
+ * don't land on top of each other.
+ */
+function stampAlong(from: [number, number], to: [number, number], pattern: number[][]): void {
+  const newStroke = from[0] === to[0] && from[1] === to[1]; // input.ts sends (c, c) on mouse down
+  const spacing = pattern.length * 1.2;
+  if (!newStroke && Math.hypot(to[0] - lastStamp[0], to[1] - lastStamp[1]) < spacing) return;
+  lastStamp = to;
+  runPass(gl, stampProgram, next!, { u_state: current!.textures[0], u_pattern: patternTexture(pattern) }, () => {
+    stampProgram.setVec2('u_centre', to[0], to[1]);
+    stampProgram.setInt('u_turns', Math.floor(Math.random() * 4)); // random direction
+  });
+  [current, next] = [next, current];
   needsDraw = true;
 }
 
 function draw(): void {
   if (!current) return;
   const dpr = window.devicePixelRatio || 1;
-  const screenCell = settings.cellSize * view.zoom; // on-screen cell size, CSS px
-  // Gap is 1/12 of a cell (2 px at 24 px) and grows with zoom; tiny cells get none.
-  const gap = screenCell >= 6 ? screenCell / 12 : 0;
+  const screenCell = cellSize() * view.zoom; // on-screen cell size, CSS px
+  // Gap is 1/12 of a cell (2 px at 24 px) and grows with zoom; tiny cells
+  // and rules without gaps (Lenia) get none.
+  const gap = rule.showGaps && screenCell >= 6 ? screenCell / 12 : 0;
+  // Brush preview size: the stamp's size for stamp brushes, else the brush size.
+  const brush = rule.brush();
+  const previewRadius = brush.kind === 'stamp' ? brush.pattern.length / 2 : settings.brushSize / 2;
   runPass(gl, displayProgram, null, { u_state: current.textures[0] }, () => {
     displayProgram.setFloat('u_cellPx', screenCell * dpr);
     displayProgram.setFloat('u_gapPx', gap * dpr);
     displayProgram.setVec2('u_offset', view.offsetX, view.offsetY);
     displayProgram.setFloat('u_canvasHeight', canvas.height);
     displayProgram.setVec2('u_brushCentre', brushCell?.[0] ?? 0, brushCell?.[1] ?? 0);
-    displayProgram.setFloat('u_brushRadius', brushCell ? settings.brushSize * 0.5 : 0);
+    displayProgram.setFloat('u_brushRadius', brushCell ? previewRadius : 0);
   });
   needsDraw = false;
 }
@@ -194,7 +295,9 @@ function frame(now: number): void {
 function start(): void {
   try {
     initGL();
-    resize();
+    resizeCanvas();
+    freshGrid();
+    draw();
     lastTime = performance.now();
     accumulated = 0;
     frameId = requestAnimationFrame(frame);
@@ -215,7 +318,6 @@ canvas.addEventListener('webglcontextlost', (event) => {
 });
 canvas.addEventListener('webglcontextrestored', () => {
   console.warn('WebGL context restored; rebuilding.');
-  stats.generation = 0;
   start();
 });
 
@@ -229,13 +331,13 @@ function safely(action: () => void): void {
   }
 }
 
-window.addEventListener('resize', () => safely(resize));
+window.addEventListener('resize', () => safely(onWindowResize));
 
 start();
 
 // --- Mouse ---
 setupInput(canvas, view, {
-  cellSize: () => settings.cellSize,
+  cellSize,
   gridSize: () => (current ? [current.width, current.height] : [1, 1]),
   paint: (from, to, alive) => safely(() => paint(from, to, alive)),
   hover: (cell) => {
@@ -248,28 +350,40 @@ setupInput(canvas, view, {
 });
 
 // --- Control panel and keyboard ---
-createUI(settings, view, stats, {
+// What rules may ask for from their own panel controls.
+const ruleHost: RuleHost = {
+  regrid: () => safely(regrid),
+  loadCells: (make) => safely(() => loadCells(make)),
+};
+
+createUI(settings, view, stats, RULES, ruleHost, {
+  setRule: (id) => {
+    let ok = false;
+    safely(() => {
+      ok = switchRule(id);
+    });
+    return ok;
+  },
   stepOnce: () => safely(() => {
     simulateStep();
     needsDraw = true;
   }),
-  randomize: () => safely(() => resetCells(true)),
-  clear: () => safely(() => resetCells(false)),
+  randomize: () => safely(() => loadCells((w, h) => rule.makeCells(w, h, true))),
+  clear: () => safely(() => loadCells((w, h) => rule.makeCells(w, h, false))),
   resetView: () => {
     view.zoom = 1;
     view.offsetX = 0;
     view.offsetY = 0;
     needsDraw = true;
   },
-  cellSizeChanged: () => safely(resize),
   setZoom: (zoom) => {
-    zoomAt(view, settings.cellSize, window.innerWidth / 2, window.innerHeight / 2, zoom);
+    zoomAt(view, cellSize(), window.innerWidth / 2, window.innerHeight / 2, zoom);
     if (current) wrapView(view, current.width, current.height);
     needsDraw = true;
   },
 });
 
-// Dev check: ?test=1 compares the GPU rule against the CPU reference.
+// Dev check: ?test=1 compares the GPU rules against the CPU references.
 if (params.has('test')) {
   try {
     const result = runGpuTest();

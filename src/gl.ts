@@ -137,6 +137,45 @@ export function rgba8Spec(gl: WebGL2RenderingContext): TextureSpec {
   return { internalFormat: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE };
 }
 
+/** One 32-bit float per pixel (red only). Used for Lenia's kernel weights (read-only, never rendered into). */
+export function r32fSpec(gl: WebGL2RenderingContext): TextureSpec {
+  return { internalFormat: gl.R32F, format: gl.RED, type: gl.FLOAT };
+}
+
+/** True if this GPU can render (write) into textures of this format. */
+function canRenderTo(gl: WebGL2RenderingContext, spec: TextureSpec): boolean {
+  const texture = createTexture(gl, 1, 1, spec);
+  const framebuffer = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.deleteFramebuffer(framebuffer);
+  gl.deleteTexture(texture);
+  return ok;
+}
+
+/**
+ * A float texture format we can render into, for rules whose cells hold
+ * fractional values (Lenia, Neural). WebGL2 can always *read* float
+ * textures, but *writing* them needs the EXT_color_buffer_float extension
+ * (getExtension also switches it on). Try 32-bit floats first, then 16-bit
+ * (less precise, but enough for most patterns), and only then give up.
+ * Uploads always use Float32Array data; the GPU converts it for 16-bit.
+ */
+export function floatStateSpec(gl: WebGL2RenderingContext): TextureSpec {
+  const full = gl.getExtension('EXT_color_buffer_float');
+  const half = full ?? gl.getExtension('EXT_color_buffer_half_float');
+  const rgba32f = { internalFormat: gl.RGBA32F, format: gl.RGBA, type: gl.FLOAT };
+  const rgba16f = { internalFormat: gl.RGBA16F, format: gl.RGBA, type: gl.FLOAT };
+  if (full && canRenderTo(gl, rgba32f)) return rgba32f;
+  if (half && canRenderTo(gl, rgba16f)) return rgba16f;
+  throw new GLError(
+    "This GPU can't render into float textures (EXT_color_buffer_float), " +
+      'which Lenia needs. Game of Life still works.',
+  );
+}
+
 /**
  * Create a texture: an image stored on the GPU. For us, one pixel = one cell.
  * `data` is the initial contents row by row (row 0 first); null = all zeros.

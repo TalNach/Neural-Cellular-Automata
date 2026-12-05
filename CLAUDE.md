@@ -67,11 +67,17 @@ src/
   editor.ts        // live rule editor (filter weights + activation code box, recompile)
   wallpaper.ts     // ?wallpaper=1 mode
   cpuLife.ts       // CPU reference Game of Life, used to test the GPU version
-  gpuTest.ts       // ?test=1 CPU-vs-GPU check
+  cpuLenia.ts      // CPU reference Lenia (also builds the kernel the GPU uses)
+  gpuTest.ts       // ?test=1 CPU-vs-GPU check (Life exact, Lenia within 0.006)
+  rules/
+    rule.ts        // Rule interface (state format, grid sizing, step, cells, brush, controls)
+    life.ts        // Game of Life rule module
+    lenia.ts       // Lenia rule module (params, kernel texture, Orbium)
   shaders/
     fullscreen.vert // full-screen triangle used by every pass
     copy.frag      // texture copy: resize (crop/pad) and RGBA8 readback
-    paint.frag     // brush: set cells along a stroke to alive/dead
+    paint.frag     // brush: set cells along a stroke to alive/dead/noise
+    stamp.frag     // place a rotated pattern (Orbium creature brush)
     life.frag      // Game of Life rule
     lenia.frag     // Lenia rule
     neural.frag    // 3x3 filter + activation function (template; activation code injected)
@@ -99,6 +105,10 @@ These are settled. Don't change them without asking.
 - **Context loss:** listen for `webglcontextlost` / `webglcontextrestored` and rebuild GL resources on restore.
 - Use `requestAnimationFrame` for the loop, with a separate steps-per-second setting for the simulation.
 - Respect `gl.MAX_TEXTURE_SIZE` when sizing grids.
+- **Rules are modules** in `src/rules/` implementing the `Rule` interface; `main.ts` must stay rule-agnostic. A new rule = one rule file + its shader + an entry in `RULES`.
+- **Lenia grid:** width is the Grid width setting; height = width × window height / window width, computed when the grid is (re)built. Window resizes don't change it; the display stretches it to the window width (the grid wraps if the window gets taller).
+- **Lenia brush defaults to placing Orbium creatures**, because with Orbium's parameters random noise almost never survives (CPU experiment, Stage 4a). The noise brush stays as an option.
+- **Lenia uses Bert Chan's original formulas:** kernel core `exp(4 - 1/(r(1-r)))`, growth `2·exp(-(u-μ)²/(2σ²)) - 1`, update `clamp(A + dt·G, 0, 1)`.
 
 ## Testing
 
@@ -125,10 +135,11 @@ Optional later:
 
 ## Current status
 
-**Current stage:** 3 done (interaction + lil-gui). Next: Stage 4 (Lenia, then visuals).
+**Current stage:** 4a done (Lenia + rule modules). Next: Stage 4b (visuals: palettes, trails, glow).
 
 - Stage 0: Vite 8 + TypeScript 7 project, `base: './'`, GitHub Pages workflow (`.github/workflows/deploy.yml`). Pages deploy is live at `https://talnach.github.io/Neural-Cellular-Automata/` (repo made public; Pages needs that on a free account).
 - **Wallpaper on hold (Stage 6):** the user wants a built-in wallpaper feature rather than relying on Lively, and has put it aside for now. The Lively smoke test is dropped. When resumed, discuss options first (e.g. our own small desktop wrapper app that places the page behind the desktop icons); this would change the Non-goals/Tech stack, so ask before doing it.
 - Stage 1: `src/cpuLife.ts` (pure `createGrid`, `randomize`, `step`, `resizeGrid`) and `src/main.ts` (2D canvas drawing, 24 px cells with 2 px gap, 10 steps/s, resize keeps state). Settings are constants in `main.ts` until the Stage 3 GUI.
 - Stage 2: `src/gl.ts` (context, `Program` with readable compile errors, `StateBuffer` = list of textures + one framebuffer, `runPass`, `readPixelsRGBA`), shaders `fullscreen.vert`, `life.frag`, `display.frag`, `copy.frag`. Resize copies the old state on the GPU (no reset). Context loss rebuilds everything and reseeds randomly. `?test=1` runs `gpuTest.ts` (64×48, seed 12345, 100 steps) and shows PASS/FAIL; it passes. Gap is 2 px for cells ≥ 6 px, none below.
 - Stage 3: `src/input.ts` (left-drag paint, right-drag erase, wheel zoom toward cursor 1–32×, middle-drag pan with wrap; `screenToGrid` uses the same maths as `display.frag`), `src/ui.ts` (lil-gui panel with folders Simulation / Grid / Brush / View, tooltips on every control, shortcuts Space/N/R/C/0/H, help card remembered in localStorage, Paused badge, UI scaled by screen size via `--ui-scale` plus a saved Text size slider), `paint.frag` (stroke = segment between mouse positions, wraps). `display.frag` does zoom/pan/wrap and a blue brush preview; the gap is 1/12 of the on-screen cell (grows with zoom, none under 6 px). The temporary `?cell=` / `?speed=` options are gone. Checked in headless Chrome with simulated mouse/keys: paint, erase, zoom, pan, reset, step, pause badge all work; `?test=1` still passes.
+- Stage 4a: rule modules in `src/rules/` (`Rule` interface; `main.ts` is rule-agnostic; Rule dropdown + one panel folder per rule). Lenia: `lenia.frag` + `cpuLenia.ts` (exponential kernel core, Gaussian growth, Chan's formulas), RGBA32F state via `floatStateSpec` (16F fallback), kernel as R32F texture, sliders R/μ/σ/dt, Grid width 128–512 (default 256), Load Orbium preset. Lenia brush defaults to stamping Orbiums (`stamp.frag`), noise brush optional. `?test=1` passes for both rules; Orbium verified to glide in headless Chrome.

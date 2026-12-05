@@ -43,15 +43,17 @@ void main() {
   bool inGap = any(lessThan(inCell, vec2(halfGap))) ||
                any(greaterThanEqual(inCell, vec2(u_cellPx - halfGap)));
 
-  bool alive = texelFetch(u_state, cell, 0).r > 0.5;
-  vec3 color = alive ? vec3(1.0) : vec3(0.0); // white cells on black
+  // The cell's value: 0 or 1 for Life, anything in between for Lenia.
+  // Shown as brightness: 0 = black, 1 = white.
+  float value = clamp(texelFetch(u_state, cell, 0).r, 0.0, 1.0);
+  vec3 color = vec3(value);
 
   // Brush preview: tint the cells the brush would paint, using the same
-  // distance test as paint.frag.
+  // distance test as paint.frag. Dark blue for empty, light blue for full.
   if (u_brushRadius > 0.0) {
     vec2 d = wrappedDelta(u_brushCentre, vec2(cell) + 0.5, sizeF);
     if (length(d) <= u_brushRadius + 0.001) {
-      color = alive ? vec3(0.70, 0.82, 1.0) : vec3(0.16, 0.26, 0.45);
+      color = mix(vec3(0.16, 0.26, 0.45), vec3(0.70, 0.82, 1.0), value);
     }
   }
 

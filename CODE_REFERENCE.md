@@ -2,7 +2,7 @@
 
 Every file in the project and every function in it: what it does, what goes in, what comes out, and who uses it. It's meant for looking things up. For the bigger ideas (what a texture or shader is, why ping-pong) see `CODE_GUIDE.md`; for the history see `STAGES.md`.
 
-**Up to date with:** Stage 3 (interaction + control panel).
+**Up to date with:** Stage 4a (Lenia rule and rule modules).
 
 How to read the signatures: `name(param: type, other = default): ReturnType`. `void` means it returns nothing (Python's `None`). `[number, number]` is a pair of numbers (a tuple). A `?` after a parameter name means it's optional.
 
@@ -15,10 +15,14 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 - [`src/gl.ts`](#srcglts): WebGL2 helpers
 - [`src/input.ts`](#srcinputts): mouse, zoom, pan
 - [`src/ui.ts`](#srcuits): control panel, keys, help card
+- [`src/rules/rule.ts`](#srcrulesrulets): the Rule interface
+- [`src/rules/life.ts`](#srcruleslifets): Game of Life rule
+- [`src/rules/lenia.ts`](#srcrulesleniats): Lenia rule
 - [`src/cpuLife.ts`](#srccpulifets): CPU Game of Life (reference)
+- [`src/cpuLenia.ts`](#srccpuleniats): CPU Lenia (reference)
 - [`src/gpuTest.ts`](#srcgputestts): CPU-vs-GPU check
 - [`src/style.css`](#srcstylecss)
-- [Shaders](#shaders-srcshaders): `fullscreen.vert`, `life.frag`, `display.frag`, `copy.frag`, `paint.frag`
+- [Shaders](#shaders-srcshaders): `fullscreen.vert`, `life.frag`, `lenia.frag`, `display.frag`, `copy.frag`, `paint.frag`, `stamp.frag`
 
 ---
 
@@ -42,84 +46,104 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 
 ## `src/main.ts`
 
-**Role:** the entry point. It owns all the app state (settings, view, GPU textures), builds the GPU resources, runs the render loop, and connects the mouse (`input.ts`) and the panel (`ui.ts`) to GPU actions. Everything at the top level of the file runs once when the page loads.
+**Role:** the entry point. It owns all the app state (current rule, settings, view, GPU textures), builds the shared GPU resources, runs the render loop, and connects the mouse (`input.ts`), the panel (`ui.ts`) and the rule modules (`src/rules/`) to GPU actions. It never does rule-specific maths itself. Everything at the top level of the file runs once when the page loads.
 
 ### Module-level state
 
 | Name | Type | Meaning |
 |---|---|---|
+| `RULES` | `Rule[]` | Every rule, in Rule-dropdown order: `[lifeRule, leniaRule]`. |
+| `rule` | `Rule` | The rule currently running. |
 | `params` | `URLSearchParams` | The URL's query string. Only `?test=1` is used. |
-| `settings` | `Settings` | `paused`, `stepsPerSecond` (default 10), `cellSize` (CSS px, default 24), `brushSize` (cells, default 3). Edited by the panel, read by the loop. |
+| `settings` | `Settings` | `ruleId`, `paused`, `stepsPerSecond`, `brushSize`. Edited by the panel, read by the loop. |
 | `view` | `View` | `zoom` and pan `offsetX` / `offsetY`. Shared with `input.ts` and `ui.ts`. |
-| `stats` | `Stats` | `generation`: steps since the last Clear/Randomize. Shown in the panel. |
+| `stats` | `Stats` | `generation`: steps since the last Clear/Randomize/preset. |
 | `brushCell` | `[number, number] \| null` | Where to draw the brush preview (a cell centre), or `null` to hide it. |
 | `needsDraw` | `boolean` | Redraw on the next frame even if no simulation step happened. |
 | `canvas`, `gl` | | The page's canvas and its WebGL2 context. |
-| `lifeProgram`, `displayProgram`, `copyProgram`, `paintProgram` | `Program` | The four compiled shader programs. |
+| `displayProgram`, `copyProgram`, `paintProgram`, `stampProgram` | `Program` | The shared shader programs (rules compile their own). |
+| `patternTextures` | `Map<number[][], WebGLTexture>` | Stamp patterns already uploaded to the GPU. |
 | `current`, `next` | `StateBuffer \| null` | The ping-pong pair: read `current`, write `next`, swap. |
+| `lastStamp` | `[number, number]` | Where the last stamp of the current drag was placed. |
 | `MAX_STEPS_PER_FRAME` | `5` | The most simulation steps run in one animation frame. |
 | `lastTime`, `accumulated`, `frameId` | `number` | Loop bookkeeping: time of the last frame, time not yet turned into steps, and the id needed to cancel the loop. |
+| `ruleHost` | `RuleHost` | What rule controls may ask for: `regrid` and `loadCells` (both wrapped in `safely`). |
 
 ### Functions
 
 **`clamp(v, lo, hi): number`**
-Limits `v` to the range `lo..hi`. A one-line helper, the same as Python's `min(hi, max(lo, v))`.
+Limits `v` to the range `lo..hi`, like Python's `min(hi, max(lo, v))`.
 
 **`showMessage(message: string, className = 'error-box'): void`**
-Adds a box with `message` to the page and logs it to the console: `console.error` for errors, `console.log` otherwise. `className` picks the style: `'error-box'` (red, top) or `'test-box pass'` / `'test-box fail'`. It's how failures stay visible instead of leaving a black screen.
+Adds a box with `message` to the page and logs it to the console. `className` picks the style: `'error-box'` (red, top) or `'test-box pass'` / `'test-box fail'`. It's how failures stay visible instead of leaving a black screen.
 
 **`describeError(e: unknown): string`**
-Turns a caught error into display text. A `GLError` (meant for users) is shown as is; anything else gets an "Unexpected error:" prefix and its stack trace.
+Turns a caught error into display text. A `GLError` is shown as is; anything else gets an "Unexpected error:" prefix and its stack trace.
 
 **`initGL(): void`**
-Gets the WebGL2 context and compiles all four shader programs. Sets `current` and `next` to `null`, because any old buffers died with an old context. Throws `GLError` on failure. Called by `start()`.
+Gets the WebGL2 context, compiles the four shared programs, clears the pattern texture cache, and calls `init()` on every rule (each compiles its own shader). Sets `current` / `next` to `null`. Throws `GLError` on failure. Called by `start()`.
 
-**`gridSizeForWindow(): [number, number]`**
-How many whole cells fit in the window: `floor(window size / settings.cellSize)`, at least 1 and at most the GPU's `MAX_TEXTURE_SIZE`. Returns `[width, height]` in cells.
+**`wantedGridSize(): [number, number]`**
+The current rule's `gridSize()`, limited to 1..`MAX_TEXTURE_SIZE`.
 
-**`uploadGrid(randomCells: boolean, w: number, h: number): StateBuffer`**
-Makes a `w`×`h` grid on the CPU (random if `randomCells`, else all dead), converts 1 → 255 (R8 textures read 255 as 1.0), and uploads it as a new `StateBuffer`. Used by `resize()` on first start and by `resetCells()`.
+**`cellSize(): number`**
+On-screen cell size in CSS px at zoom 1, from `rule.cellSize(grid width)`. Also passed to `input.ts`.
 
-**`resize(): void`**
-Fits everything to the window and the current cell size. It:
-1. sets the canvas backing store to window size × `devicePixelRatio`;
-2. computes the grid size;
-3. on first start, uploads a random grid; if the grid size changed, copies the old cells into a new buffer with `copy.frag` (crop/pad, no reset);
-4. resizes `next` if needed, wraps the view, and draws.
+**`matchNext(): void`**
+Recreates `next` with the same size and format as `current`.
 
-Called at startup, on window resize, and when the Cell size slider changes.
+**`freshGrid(): void`**
+A brand-new grid for the current rule at its wanted size, filled with `rule.makeCells(w, h, true)` (random). Resets the generation count and wraps the view. Used at startup and on rule switch.
+
+**`regrid(): void`**
+Brings the grid to the rule's wanted size **keeping the cells**: copies the old grid into a new buffer with `copy.frag` (crop/pad, top-left anchored). Does nothing if the size didn't change; calls `freshGrid()` if there's no grid yet.
+
+**`loadCells(make: (width, height) => ArrayBufferView): void`**
+Same size, all cells replaced by `make(width, height)`, which must return data in the rule's upload format. Resets the generation count. Used by Randomize, Clear and presets.
+
+**`resizeCanvas(): void`**
+Sets the canvas backing store to window size × `devicePixelRatio`.
+
+**`onWindowResize(): void`**
+Resizes the canvas; if the rule's grid follows the window (`!rule.fixedGrid`) also calls `regrid()`; then draws.
+
+**`switchRule(id: string): boolean`**
+Switches to the rule with this id: checks the GPU supports it (`stateSpec()`; shows the error and returns `false` if not), applies its default speed and brush size, resets the view, and makes a fresh grid. Returns `true` on success.
 
 **`simulateStep(): void`**
-One Game of Life generation on the GPU: runs `life.frag` from `current` into `next`, swaps them, and adds 1 to `stats.generation`.
+One generation: `rule.step(gl, current, next)`, swap, `stats.generation++`.
 
 **`paint(from: [number, number], to: [number, number], alive: boolean): void`**
-Paints (`alive = true`) or erases along the stroke from `from` to `to` (cell centres, in grid coordinates) with `paint.frag`, using `settings.brushSize`. Then swaps and sets `needsDraw`. Called through the input callbacks.
+Applies the brush along a stroke between two cell centres. If the rule's brush is a **stamp** and we're drawing (not erasing), hands over to `stampAlong()`. Otherwise one `paint.frag` pass with radius `brushSize / 2`, value 1 (draw) or 0 (erase), the noise flag for noise brushes, and a random seed.
 
-**`resetCells(randomCells: boolean): void`**
-Replaces the whole grid with random cells (Randomize) or dead cells (Clear), keeping its size. Resets the generation counter.
+**`patternTexture(pattern: number[][]): WebGLTexture`**
+Returns the GPU texture for a stamp pattern (rows of values), uploading it as R32F on first use.
+
+**`stampAlong(from, to, pattern): void`**
+Stamp brush. On mouse-down (`from` equals `to`) it always stamps; while dragging, only once the mouse is at least 1.2 pattern-widths from `lastStamp`. Each stamp is one `stamp.frag` pass centred on `to` with a random rotation (0–3 quarter turns).
 
 **`draw(): void`**
-Draws the current state to the screen with `display.frag`. It computes the on-screen cell size (`cellSize × zoom`) and the gap (1/12 of a cell, none under 6 px), converts both to device pixels, and passes them plus the pan offset, canvas height and brush preview as uniforms. Clears `needsDraw`.
+Draws the current state with `display.frag`. It passes in device pixels: the on-screen cell size (`cellSize() × zoom`), the gap (only if `rule.showGaps`; 1/12 of a cell; none under 6 px), the pan offset, the canvas height, and the brush preview (centre, and radius: half the pattern size for stamps, else half the brush size). Clears `needsDraw`.
 
 **`frame(now: number): void`**
-The render loop body, called by the browser before each screen refresh (`requestAnimationFrame`). `now` is the time in ms. It adds the elapsed time (or discards it while paused), runs as many `simulateStep()`s as fit (at most 5), draws if anything changed, and schedules itself again.
+The render loop body, called before each screen refresh (`requestAnimationFrame`). Adds elapsed time (or discards it while paused), runs as many `simulateStep()`s as fit (at most 5), draws if anything changed, schedules itself again.
 
 **`start(): void`**
-Builds everything (`initGL`, `resize`), resets the loop timing and starts the loop. Shows any error on the page. Called at load and after a WebGL context is restored.
+`initGL`, `resizeCanvas`, `freshGrid`, `draw`, then starts the loop. Shows any error on the page. Called at load and after a context restore.
 
 **`safely(action: () => void): void`**
-Runs `action` only if the GPU context is alive, and shows any error on the page instead of letting it crash silently. Wraps every GPU action triggered by the user.
+Runs `action` only if the GPU context is alive, and shows any error on the page. Wraps every user-triggered GPU action.
 
 ### Event listeners and wiring (top level)
 
 | Code | What it does |
 |---|---|
-| `canvas` `webglcontextlost` | Calls `preventDefault()` (asks for the context back) and stops the loop. |
-| `canvas` `webglcontextrestored` | Resets the generation and calls `start()` to rebuild everything (the grid restarts randomly). |
-| `window` `resize` | `safely(resize)`. |
+| `canvas` `webglcontextlost` | `preventDefault()` (asks for the context back), stops the loop. |
+| `canvas` `webglcontextrestored` | `start()`: rebuilds everything; the grid restarts randomly. |
+| `window` `resize` | `safely(onWindowResize)`. |
 | `start()` | Starts the app. |
 | `setupInput(canvas, view, {...})` | Connects the mouse. Callbacks: `cellSize`, `gridSize`, `paint` (→ `paint()`), `hover` (sets `brushCell`), `viewChanged` (sets `needsDraw`). |
-| `createUI(settings, view, stats, {...})` | Builds the panel. Actions: `stepOnce`, `randomize`, `clear`, `resetView` (zoom 1, offset 0), `cellSizeChanged` (→ `resize`), `setZoom` (zooms around the screen centre). |
+| `createUI(settings, view, stats, RULES, ruleHost, {...})` | Builds the panel. Actions: `setRule` (→ `switchRule`), `stepOnce`, `randomize` / `clear` (→ `loadCells` with the rule's random / empty cells), `resetView`, `setZoom` (zoom around the screen centre). |
 | `if (params.has('test'))` | Runs `runGpuTest()` and shows the PASS/FAIL box. |
 
 ---
@@ -160,6 +184,15 @@ The setters only work while this program is in use, so call them inside `runPass
 
 ### `r8Spec(gl): TextureSpec`
 One byte per pixel, red channel only. Shaders read it as 0.0–1.0. Used for the Life state.
+
+### `r32fSpec(gl): TextureSpec`
+One 32-bit float per pixel (red only). Used for read-only data textures: Lenia's kernel and stamp patterns.
+
+### `canRenderTo(gl, spec): boolean` *(internal)*
+Creates a 1×1 texture of that format, attaches it to a framebuffer and checks it's complete. True if the GPU can write into that format.
+
+### `floatStateSpec(gl): TextureSpec`
+A float format for rule states that the GPU can render into. Turns on `EXT_color_buffer_float` (or `EXT_color_buffer_half_float`), then tries RGBA32F, then RGBA16F. Throws `GLError` if neither works. Uploads use `Float32Array` data in both cases.
 
 ### `rgba8Spec(gl): TextureSpec`
 Four bytes per pixel. The only format WebGL2 guarantees can be read back, so the test copies into it before reading.
@@ -242,16 +275,16 @@ Registers all mouse listeners on the canvas. Inside it:
 
 ## `src/ui.ts`
 
-**Role:** everything the user sees besides the grid: the lil-gui panel, keyboard shortcuts, the help card, the Paused badge, and the UI scale.
+**Role:** everything the user sees besides the grid: the lil-gui panel (including the Rule dropdown and one folder per rule), keyboard shortcuts, the help card, the Paused badge, and the UI scale.
 
 ### `interface Settings`
-`{ paused, stepsPerSecond, cellSize, brushSize }`: edited directly by the panel (see `main.ts`).
+`{ ruleId, paused, stepsPerSecond, brushSize }`: edited directly by the panel (see `main.ts`).
 
 ### `interface Stats`
 `{ generation }`: read-only numbers shown in the panel.
 
 ### `interface UIActions`
-Functions the panel calls in `main.ts`: `stepOnce()`, `randomize()`, `clear()`, `resetView()`, `cellSizeChanged()`, `setZoom(zoom)`.
+Functions the panel calls in `main.ts`: `setRule(id): boolean` (false = switch failed), `stepOnce()`, `randomize()`, `clear()`, `resetView()`, `setZoom(zoom)`.
 
 ### Constants
 `HELP_HIDDEN_KEY = 'nca.helpHidden'` and `TEXT_SIZE_KEY = 'nca.textSize'`: the `localStorage` keys that remember whether the help card is hidden and the Text size setting.
@@ -259,24 +292,128 @@ Functions the panel calls in `main.ts`: `stepOnce()`, `randomize()`, `clear()`, 
 ### `applyUiScale(textSize: number): void`
 Sets the CSS variable `--ui-scale` on the page to (auto scale × `textSize`). The auto scale is `min(window width / 1500, window height / 850)`, limited to 1–3, so bigger or higher-resolution screens get a bigger UI. `style.css` multiplies every UI size by it.
 
-### `createUI(settings, view, stats, actions): void`
-Builds the whole UI. Inside it:
+### `createUI(settings, view, stats, rules, ruleHost, actions): void`
+Builds the whole UI. `rules` is the list of rules (for the dropdown and folders); `ruleHost` is passed to each rule's `addControls`. Inside it:
 
 | Piece | What it does |
 |---|---|
 | `uiPrefs` | `{ textSize }`, loaded from `localStorage` (default 1). It's re-applied on window resize. |
-| `tip(controller, text)` | Adds a hover tooltip to a panel control and returns the control, so calls can be chained. |
 | badge | The `PAUSED` element at the top centre. |
-| help card | The HTML card with rules, mouse and key controls, and a tip. |
+| help card | The HTML card: rule title and description, mouse and key controls, a tip. The rule parts are filled in by `applyRule()`. |
 | `setHelpVisible(visible)` | Shows or hides the help card and remembers the choice. |
 | `buttons` | The functions behind the panel buttons and shortcuts: `pause`, `step` (only while paused), `randomize`, `clear`, `resetView`, `help`. |
+| Rule dropdown | `{name: id}` options from `rules`. On change: calls `actions.setRule`; if that fails, restores the previous choice. Then `applyRule()`. |
 | Simulation folder | Pause/Resume, Step once, Speed (1–120), Generation (read-only, live). |
-| Grid folder | Cell size (1–64, calls `cellSizeChanged`), Randomize, Clear. |
-| Brush folder | Size (1–40 cells). |
+| Grid folder | Randomize, Clear. |
+| Rule folders | One per rule (`"<name> settings"`), filled by `rule.addControls(folder, ruleHost)`; kept in `ruleFolders`. |
+| Brush folder | Size (1–60 cells). |
 | View folder | Zoom (1–32, a get/set proxy over `view.zoom`), Reset view, Text size (0.6–2, saved). |
+| `applyRule()` | Shows only the active rule's folder, fills the help card's title, description and left-drag text from the rule, and refreshes every control's display (speed and brush size change on switch). |
 | `togglePause()` | Flips `settings.paused` and calls `refreshPaused()`. |
 | `refreshPaused()` | Updates the pause button label, enables Step once only while paused, and shows or hides the badge. |
-| `keydown` listener | Space, N, R, C, 0, H map to the `buttons` functions. Ignored while Ctrl/Alt/Cmd is held or while typing in a panel field; unfocuses panel buttons first so Space doesn't trigger twice. |
+| `keydown` listener | Space, N, R, C, 0, H map to the `buttons` functions. Ignored while Ctrl/Alt/Cmd is held, while typing in a panel field, or while a dropdown has focus; unfocuses panel buttons first so Space doesn't trigger twice. |
+
+---
+
+## `src/rules/rule.ts`
+
+**Role:** the contract every rule module fills in, so `main.ts` can run any rule the same way.
+
+### `type Brush`
+What left-drag paints: `{ kind: 'solid' }` (cells become 1), `{ kind: 'noise' }` (random values) or `{ kind: 'stamp', pattern }` (places a square pattern of values, randomly rotated). Right-drag always erases.
+
+### `interface RuleHost`
+What a rule's panel controls can ask the app to do: `regrid()` (grid size setting changed; rebuild keeping the cells) and `loadCells(make)` (replace every cell with `make(width, height)`).
+
+### `interface Rule`
+
+| Member | Meaning |
+|---|---|
+| `id`, `name` | Code name (`'life'`) and display name (`'Game of Life'`). |
+| `helpText`, `paintLabel` | Help card description and left-drag text. |
+| `defaults` | `{ stepsPerSecond, brushSize }` applied on switching to the rule. |
+| `showGaps` | Draw gaps between cells. |
+| `fixedGrid` | `true` = grid size is a setting and ignores window resizes; `false` = grid follows the window. |
+| `brush()` | The current `Brush` (can depend on the rule's settings). |
+| `init(gl, vertexSource)` | Compile shaders, create GPU resources. Called at startup and after context loss. |
+| `stateSpec()` | Texture format of the state; throws `GLError` if unsupported. |
+| `gridSize()` | Wanted grid size in cells. |
+| `cellSize(gridWidth)` | On-screen cell size in CSS px at zoom 1. |
+| `makeCells(w, h, random)` | Starting cells in the upload format: random or empty. |
+| `step(gl, from, to)` | One simulation step. |
+| `addControls(folder, host)` | Add the rule's controls to its panel folder. |
+
+### `tip(controller, text): Controller`
+Adds a hover tooltip (HTML `title`) to a lil-gui control and returns it, so calls can be chained. Used by `ui.ts` and the rules.
+
+---
+
+## `src/rules/life.ts`
+
+**Role:** Conway's Game of Life as a rule. Behaviour unchanged since Stage 2.
+
+| Name | What it is |
+|---|---|
+| `settings` | `{ cellSize: 24 }`: CSS px per cell. |
+| `gl`, `program` | The context and the compiled `life.frag`. |
+| `lifeRule` | The `Rule` object. |
+
+`lifeRule`'s parts:
+- `init`: compiles `life.frag`.
+- `stateSpec`: R8.
+- `gridSize`: `floor(window / cellSize)`.
+- `cellSize`: the setting.
+- `makeCells`: `createGrid` + `randomize` (30%) from `cpuLife.ts`, ×255.
+- `step`: one `life.frag` pass.
+- `brush`: solid.
+- Defaults: 10 steps/s, brush 3; gaps on; `fixedGrid` false.
+- `addControls`: the Cell size slider (1–64, calls `host.regrid()`).
+
+---
+
+## `src/rules/lenia.ts`
+
+**Role:** Lenia as a rule: its settings, the kernel texture, random patches, and the Orbium creature (preset and stamp).
+
+| Name | What it is |
+|---|---|
+| `params` | `LeniaParams` edited by the sliders; starts at Orbium's values (R 13, μ 0.15, σ 0.015, dt 0.1). |
+| `grid` | `{ width: 256 }`: cells across. |
+| `brushSetting` | `{ type: 'creature' \| 'noise' }`: the Brush type dropdown. |
+| `GRID_WIDTHS` | `[128, 192, 256, 384, 512]`: the Grid width choices. |
+| `ORBIUM_PARAMS`, `ORBIUM` | Orbium's settings and its 20×20 pattern (values 0–1, from Bert Chan's Lenia). |
+| `gl`, `program` | The context and the compiled `lenia.frag`. |
+| `spec`, `specError` | The float format found at `init`, or `null` plus the reason. |
+| `kernelTexture`, `kernelRadius` | The kernel as an R32F texture and the radius it was built for. |
+
+**`ensureKernel(): void`**
+Rebuilds the kernel texture with `buildKernel(params.radius)` if the radius changed since last time.
+
+**`randomInt(n): number`**
+A random whole number 0..n-1.
+
+**`emptyCells(width, height): Float32Array`**
+An all-zero RGBA float grid (4 floats per cell; the value is in red).
+
+**`setCell(data, width, height, x, y, v): void`**
+Sets cell (x, y)'s value, wrapping around the edges.
+
+**`randomPatches(width, height): Float32Array`**
+A few squares (3 kernel radii wide) of random values. Most fade with Orbium's settings, and some become creatures or blobs. Smaller patches always faded in a CPU experiment.
+
+**`placeOrbiums(width, height): Float32Array`**
+An empty grid with a few Orbiums (about one per 80×80 cells, 1–12) at random places and random quarter-turn rotations.
+
+`leniaRule`'s parts:
+- `init`: compiles `lenia.frag`, forgets the old kernel, finds a float format (without failing startup).
+- `stateSpec`: the float format, or throws the saved error.
+- `gridSize`: `[grid.width, width × window height / window width]` (at least 16).
+- `cellSize`: `window width / grid width`.
+- `makeCells`: random patches or empty.
+- `step`: `ensureKernel()`, then one `lenia.frag` pass with the kernel, R, μ, σ, dt.
+- `brush`: Orbium stamp or noise, from `brushSetting`.
+- Defaults: 30 steps/s, brush 16; no gaps; `fixedGrid` true.
+- `addControls`: Grid width dropdown (→ `regrid`), Kernel radius, Growth centre, Growth width, Time step, Brush type, and **Load Orbium**. Load Orbium resets the sliders to Orbium's values, refreshes their display, and `loadCells(placeOrbiums)`.
 
 ---
 
@@ -301,24 +438,48 @@ Returns a new grid of the new size with the old cells copied in, anchored top-le
 
 ---
 
+## `src/cpuLenia.ts`
+
+**Role:** Lenia on the CPU as pure functions: the reference for the GPU test, and the source of the real kernel.
+
+### `interface LeniaParams`
+`{ radius, mu, sigma, dt }`: kernel radius R, growth centre μ, growth width σ, time step.
+
+### `kernelCore(r: number): number`
+The ring's shape at distance `r` (0 = centre, 1 = radius): `exp(4 - 1/(r(1-r)))` inside, 0 outside. Peaks at 1 when `r = 0.5`.
+
+### `buildKernel(radius: number): Float32Array`
+The (2R+1)×(2R+1) kernel, row by row (dy = -R first): `kernelCore(distance / R)` for each offset, divided by the total so the weights add up to 1.
+
+### `growth(u, mu, sigma): number`
+`2·exp(-(u-μ)²/(2σ²)) - 1`: +1 when `u = μ`, approaching -1 far away.
+
+### `leniaStep(current, next, width, height, kernel, params): void`
+One Lenia step with wrapping edges. For every cell: `u` = sum of kernel weight × neighbour value (zero weights skipped), then `next = clamp(current + dt · growth(u), 0, 1)`. One float per cell, row by row.
+
+---
+
 ## `src/gpuTest.ts`
 
-**Role:** the dev-only check at `?test=1`. It proves the GPU rule matches the CPU reference.
+**Role:** the dev-only check at `?test=1`. It proves each GPU rule matches its CPU reference.
 
 ### `interface TestResult`
 `{ pass: boolean, message: string }`.
 
 ### `seededRandom(seed: number): () => number` *(internal)*
-A small seeded random generator (mulberry32). Returns a function that gives numbers in 0–1; the same seed always gives the same sequence.
+A small seeded random generator (mulberry32). The same seed always gives the same sequence of numbers in 0–1.
 
-### `runGpuTest(width = 64, height = 48, steps = 100, seed = 12345): TestResult`
-1. Creates its own hidden canvas and WebGL context, so the running app isn't touched.
-2. Makes a seeded random grid and uploads it to the GPU.
-3. Checks the upload (step 0), then for each step: steps the CPU with `step()`, steps the GPU with `life.frag`, and compares.
-4. Returns PASS with the final population, or FAIL with the step number and the first mismatching cell.
-5. Always frees its GPU memory and context (`finally`).
+### `readValues(gl, copy, state, readback): Float32Array` *(internal)*
+Copies texture 0 of `state` into the RGBA8 `readback` buffer (`copy.frag`), reads it with `readPixelsRGBA`, and returns each cell's red channel as 0..1 (steps of 1/255).
 
-Inside it, **`compare(state, stepNumber): TestResult | null`** copies the GPU state into an RGBA8 buffer with `copy.frag`, reads it back, and returns a FAIL result for the first cell that differs from the CPU grid, or `null` if all cells match.
+### `testLife(gl, copy, width = 64, height = 48, steps = 100, seed = 12345): TestResult` *(internal)*
+Seeded 30% random grid → GPU. It checks the upload, then for each step runs `step()` (CPU) and `life.frag` (GPU) and requires every cell to match exactly. On failure it reports the step and cell; on success, the final population.
+
+### `testLenia(gl, copy, width = 48, height = 40, steps = 10, seed = 777): TestResult` *(internal)*
+R = 5, μ 0.15, σ 0.03, dt 0.1; a 24×24 seeded random patch. It gets a float format (FAIL with the reason if none), uploads, then runs `leniaStep()` (CPU) and `lenia.frag` (GPU) and requires every cell to match within **0.006** (the 8-bit readback rounds to 1/255). On success it reports the float precision used, the largest difference and the total mass.
+
+### `runGpuTest(): TestResult`
+Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs `testLife` and `testLenia`, and returns PASS only if both pass, with one message line per rule. It always frees the context (`finally`).
 
 ---
 
@@ -353,6 +514,18 @@ Uniform: `u_state` (current generation). Output: `outState` (next generation; `.
 - **`int cellAt(ivec2 pos, ivec2 size)`**: 1 if the cell at `pos` is alive, else 0. It wraps around the edges with modulo and reads the exact texel with `texelFetch`.
 - **`main()`**: counts the 8 neighbours with two loops, then applies the rule: alive next if `neighbours == 3`, or if alive now and `neighbours == 2`.
 
+### `lenia.frag`: the Lenia rule
+Uniforms:
+- `u_state`: current values;
+- `u_kernel`: (2R+1)² weights adding up to 1;
+- `u_radius`: R;
+- `u_mu`, `u_sigma`: growth centre and width;
+- `u_dt`: the time step.
+
+Output: `outState` (new value in `.r`).
+
+- **`main()`**: loops over every offset in −R..R × −R..R, skips zero kernel weights, wraps the neighbour position (double modulo, since it can be up to R below 0), and adds up `weight × value` into `u`. Then `growth = 2·exp(-(u-μ)²/(2σ²)) - 1` and the output is `clamp(old + dt·growth, 0, 1)`.
+
 ### `display.frag`: drawing to the screen
 Uniforms:
 - `u_state`: the grid;
@@ -369,7 +542,7 @@ Output: `outColor`.
   1. flips y (the GPU's origin is bottom-left, our row 0 is the top);
   2. computes the grid position `px / u_cellPx + u_offset` and wraps it with `mod` to find the cell;
   3. checks whether the pixel is in the gap (using `fract`);
-  4. picks white for alive and black for dead, tinted blue inside the brush preview (dark blue if dead, light blue if alive);
+  4. shows the cell's value (0–1) as brightness: black to white. Inside the brush preview it's tinted blue instead, from dark blue (0) to light blue (1);
   5. paints black in gaps.
 
 ### `copy.frag`: texture copy
@@ -382,8 +555,22 @@ Uniforms:
 - `u_state`: the current state;
 - `u_from`, `u_to`: the stroke ends (cell centres, unwrapped);
 - `u_radius`: the brush radius in cells;
-- `u_value`: 1 to paint, 0 to erase.
+- `u_value`: 1 to paint, 0 to erase;
+- `u_noise`: paint random values instead of 1 (never when erasing);
+- `u_seed`: changes every stroke.
 
 Output: `outState`.
 
-- **`main()`**: measures the distance from this cell's centre to the stroke segment, the shortest way round the wrapped grid. Within `u_radius` it writes `u_value`; otherwise it copies the old value.
+- **`float random01(ivec2 cell, float seed)`**: a random-looking number 0..1 from a cell and a seed, using the pcg3d integer hash.
+- **`main()`**: measures the distance from this cell's centre to the stroke segment, the shortest way round the wrapped grid. Within `u_radius` it writes `u_value`, or `random01(...)` in noise mode; otherwise it copies the old value.
+
+### `stamp.frag`: placing a pattern
+Uniforms:
+- `u_state`: the current state;
+- `u_pattern`: an n×n pattern (R32F);
+- `u_centre`: where the pattern's centre goes (cells, unwrapped);
+- `u_turns`: 0–3 quarter turns.
+
+Output: `outState`.
+
+- **`main()`**: finds this cell's position inside the n×n square centred on `u_centre` (wrapping around the grid). Outside the square it copies the old value. Inside, it rotates that position by `u_turns` to find the pattern pixel and writes the pattern's value (including zeros, which clear the area).
