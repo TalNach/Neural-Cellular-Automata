@@ -1,39 +1,77 @@
 import './style.css';
-import { createGrid, randomize, resizeGrid, step, type LifeGrid } from './cpuLife';
+import { createGrid, randomize } from './cpuLife';
+import {
+  GLError,
+  Program,
+  createStateBuffer,
+  deleteStateBuffer,
+  getWebGL2,
+  r8Spec,
+  runPass,
+  type StateBuffer,
+} from './gl';
+import { runGpuTest } from './gpuTest';
+import vertexSource from './shaders/fullscreen.vert?raw';
+import lifeSource from './shaders/life.frag?raw';
+import displaySource from './shaders/display.frag?raw';
+import copySource from './shaders/copy.frag?raw';
 
-// Stage 1: chunky Game of Life on the CPU, drawn with a 2D canvas.
+// Stage 2: Game of Life on the GPU (WebGL2). The simulation runs in
+// life.frag, the drawing in display.frag; this file sets things up and runs
+// the loop.
 
 // --- Settings (lil-gui controls come in Stage 3) ---
-const CELL_SIZE = 24; // cell size in CSS pixels
-const GAP = 2; // black gap between cells, in CSS pixels
-const STEPS_PER_SECOND = 10;
+// Temporary: ?cell=4 sets the cell size, ?speed=30 the steps per second.
+const params = new URLSearchParams(window.location.search);
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const CELL_SIZE = clamp(Number(params.get('cell')) || 24, 1, 256); // CSS pixels
+const STEPS_PER_SECOND = clamp(Number(params.get('speed')) || 10, 1, 240);
+// Black gap between cells in CSS pixels. Small cells get no gap, or they'd be all gap.
+const GAP = CELL_SIZE >= 6 ? 2 : 0;
 
-/** Show a visible error on the page instead of a silent black screen. */
-function showError(message: string): void {
-  console.error(message);
+/** Show a message box on the page (errors by default), and log it to the console. */
+function showMessage(message: string, className = 'error-box'): void {
+  if (className === 'error-box') console.error(message);
+  else console.log(message);
   const box = document.createElement('div');
-  box.className = 'error-box';
+  box.className = className;
   box.textContent = message;
   document.body.appendChild(box);
 }
 
-const canvas = document.getElementById('canvas') as HTMLCanvasElement;
-const maybeCtx = canvas.getContext('2d');
-if (!maybeCtx) {
-  showError('Could not get a 2D canvas context from the browser.');
-  throw new Error('No 2D context');
+function describeError(e: unknown): string {
+  if (e instanceof GLError) return e.message;
+  return `Unexpected error: ${e instanceof Error ? e.stack ?? e.message : String(e)}`;
 }
-const ctx: CanvasRenderingContext2D = maybeCtx;
 
-// Two grids: we read `current` and write `next`, then swap them.
-let current: LifeGrid;
-let next: LifeGrid;
+const canvas = document.getElementById('canvas') as HTMLCanvasElement;
+let gl: WebGL2RenderingContext;
 
-/** How many whole cells fit in the window (at least 1x1). */
+// GPU resources. All of them are rebuilt from scratch if the context is lost.
+let lifeProgram: Program;
+let displayProgram: Program;
+let copyProgram: Program;
+// Ping-pong: each step reads `current` and writes `next`, then they swap.
+let current: StateBuffer | null = null;
+let next: StateBuffer | null = null;
+
+/** Create the shader programs. Called at startup and after a context restore. */
+function initGL(): void {
+  gl = getWebGL2(canvas);
+  lifeProgram = new Program(gl, vertexSource, lifeSource, 'life.frag');
+  displayProgram = new Program(gl, vertexSource, displaySource, 'display.frag');
+  copyProgram = new Program(gl, vertexSource, copySource, 'copy.frag');
+  // Old buffers (if any) died with the old context.
+  current = null;
+  next = null;
+}
+
+/** How many whole cells fit in the window (at least 1x1, at most the GPU's texture limit). */
 function gridSizeForWindow(): [number, number] {
+  const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
   return [
-    Math.max(1, Math.floor(window.innerWidth / CELL_SIZE)),
-    Math.max(1, Math.floor(window.innerHeight / CELL_SIZE)),
+    clamp(Math.floor(window.innerWidth / CELL_SIZE), 1, maxSize),
+    clamp(Math.floor(window.innerHeight / CELL_SIZE), 1, maxSize),
   ];
 }
 
@@ -43,39 +81,44 @@ function resize(): void {
   canvas.width = Math.floor(window.innerWidth * dpr);
   canvas.height = Math.floor(window.innerHeight * dpr);
 
-  // Keep the existing cells if the grid size changed (crop or pad, no reset).
   const [w, h] = gridSizeForWindow();
   if (!current) {
-    current = createGrid(w, h);
-    randomize(current);
+    // First start: random cells, made on the CPU and uploaded once.
+    // R8 textures read 255 as 1.0, so alive cells are stored as 255.
+    const grid = createGrid(w, h);
+    randomize(grid);
+    current = createStateBuffer(gl, w, h, [r8Spec(gl)], [grid.cells.map((v) => v * 255)]);
   } else if (w !== current.width || h !== current.height) {
-    current = resizeGrid(current, w, h);
+    // Grid size changed: copy the old cells into a new texture on the GPU
+    // (crop or pad with dead cells, anchored top-left). No reset.
+    const resized = createStateBuffer(gl, w, h, [r8Spec(gl)]);
+    runPass(gl, copyProgram, resized, { u_src: current.textures[0] });
+    deleteStateBuffer(gl, current);
+    current = resized;
   }
-  next = createGrid(w, h);
+  // The scratch buffer just needs the right size; its contents get overwritten.
+  if (!next || next.width !== w || next.height !== h) {
+    if (next) deleteStateBuffer(gl, next);
+    next = createStateBuffer(gl, w, h, [r8Spec(gl)]);
+  }
   draw();
 }
 
+/** One Game of Life step, entirely on the GPU. */
+function simulateStep(): void {
+  if (!current || !next) return;
+  runPass(gl, lifeProgram, next, { u_state: current.textures[0] });
+  [current, next] = [next, current]; // swap
+}
+
 function draw(): void {
+  if (!current) return;
   const dpr = window.devicePixelRatio || 1;
-  const cellPx = CELL_SIZE * dpr; // cell size in device pixels
-  const halfGap = (GAP * dpr) / 2;
-
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  ctx.fillStyle = '#fff';
-  const { width, height, cells } = current;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (cells[y * width + x] === 0) continue;
-      // Round edges to whole device pixels so cells look crisp.
-      const left = Math.round(x * cellPx + halfGap);
-      const top = Math.round(y * cellPx + halfGap);
-      const right = Math.round((x + 1) * cellPx - halfGap);
-      const bottom = Math.round((y + 1) * cellPx - halfGap);
-      ctx.fillRect(left, top, right - left, bottom - top);
-    }
-  }
+  runPass(gl, displayProgram, null, { u_state: current.textures[0] }, () => {
+    displayProgram.setFloat('u_cellPx', CELL_SIZE * dpr);
+    displayProgram.setFloat('u_gapPx', GAP * dpr);
+    displayProgram.setFloat('u_canvasHeight', canvas.height);
+  });
 }
 
 // --- Render loop ---
@@ -83,27 +126,73 @@ function draw(): void {
 // We run the simulation at its own fixed rate by collecting elapsed time
 // and taking as many steps as fit into it.
 const stepMs = 1000 / STEPS_PER_SECOND;
+const MAX_STEPS_PER_FRAME = 5;
 let lastTime = performance.now();
 let accumulated = 0;
+let frameId = 0;
 
 function frame(now: number): void {
   accumulated += now - lastTime;
   lastTime = now;
 
   let steps = 0;
-  while (accumulated >= stepMs && steps < 5) {
-    step(current, next);
-    [current, next] = [next, current]; // swap
+  while (accumulated >= stepMs && steps < MAX_STEPS_PER_FRAME) {
+    simulateStep();
     accumulated -= stepMs;
     steps++;
   }
   // If we fell far behind (e.g. the tab was hidden), don't try to catch up.
-  if (steps === 5) accumulated = 0;
+  if (steps === MAX_STEPS_PER_FRAME) accumulated = 0;
 
   if (steps > 0) draw();
-  requestAnimationFrame(frame);
+  frameId = requestAnimationFrame(frame);
 }
 
-window.addEventListener('resize', resize);
-resize();
-requestAnimationFrame(frame);
+/** Build everything and start the loop. Also used after a context restore. */
+function start(): void {
+  try {
+    initGL();
+    resize();
+    lastTime = performance.now();
+    accumulated = 0;
+    frameId = requestAnimationFrame(frame);
+  } catch (e) {
+    showMessage(describeError(e));
+  }
+}
+
+// --- Context loss ---
+// The browser can take the GPU away from us (driver update, too many tabs,
+// laptop switching GPUs). All textures and programs are then gone. We stop
+// the loop and rebuild everything when it comes back. The cells can't be
+// recovered, so the grid starts again from a random pattern.
+canvas.addEventListener('webglcontextlost', (event) => {
+  event.preventDefault(); // tells the browser we want the context back
+  cancelAnimationFrame(frameId);
+  console.warn('WebGL context lost; waiting for it to be restored.');
+});
+canvas.addEventListener('webglcontextrestored', () => {
+  console.warn('WebGL context restored; rebuilding.');
+  start();
+});
+
+window.addEventListener('resize', () => {
+  if (!gl || gl.isContextLost()) return;
+  try {
+    resize();
+  } catch (e) {
+    showMessage(describeError(e));
+  }
+});
+
+start();
+
+// Dev check: ?test=1 compares the GPU rule against the CPU reference.
+if (params.has('test')) {
+  try {
+    const result = runGpuTest();
+    showMessage(result.message, result.pass ? 'test-box pass' : 'test-box fail');
+  } catch (e) {
+    showMessage(describeError(e));
+  }
+}
