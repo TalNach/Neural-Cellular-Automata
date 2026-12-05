@@ -11,5 +11,8 @@
   "devDependencies": {
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
+  },
+  "dependencies": {
+    "lil-gui": "^0.21.0"
   }
 }

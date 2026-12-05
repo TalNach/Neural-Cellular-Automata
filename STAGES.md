@@ -1,0 +1,135 @@
+# Stages
+
+What each stage of the project built, which files changed, and why. The newest stage is at the bottom. For how the code works now, see `CODE_GUIDE.md` (concepts) and `CODE_REFERENCE.md` (every function).
+
+| Stage | What | Status |
+|---|---|---|
+| 0 | Project setup and GitHub Pages deploy | Done |
+| 1 | Game of Life on the CPU | Done |
+| 2 | Game of Life on the GPU (WebGL2) | Done |
+| 3 | Interaction: paint, zoom, pan, control panel | Done |
+| 4 | Lenia rule, then visuals (palettes, trails, glow) | Next |
+| 5 | Live "Neural" rule editor | Planned |
+| 6 | Wallpaper mode | On hold |
+| 7 | Presets, URL sharing, screenshots | Planned |
+| 8–9 | AI rule generator; trained neural CA | Optional, later |
+
+---
+
+## Before Stage 0: the repo
+
+**Commits:** `abe2659` Initial commit, `b650c87` project files and `.gitignore`, `5ec0407` roadmap.
+
+The GitHub repo started as an empty Python (PyCharm) project with a placeholder `main.py`. `CLAUDE.md` was added with the full plan: what we're building, the rules for working together, the architecture, the decisions and the roadmap.
+
+---
+
+## Stage 0: setup
+
+**Commit:** `2da2184`, "Vite + TypeScript setup with GitHub Pages deploy" (2026-12-01).
+
+**Goal:** an empty full-window black page that builds and publishes itself.
+
+**Changes:**
+- **Added** `package.json` / `package-lock.json` (Vite 8 and TypeScript 7 as dev tools), `tsconfig.json` (strict type checking), `vite.config.ts` with `base: './'` (relative paths, so one build works on GitHub Pages and from disk), `index.html` (a single canvas), `src/main.ts` (placeholder) and `src/style.css` (black, full-window canvas, red error box).
+- **Added** `.github/workflows/deploy.yml`, which builds and publishes to GitHub Pages on every push to `main`.
+- **Removed** the placeholder `main.py`. **Updated** `.gitignore` for `node_modules/` and `dist/`.
+
+**Afterwards:** GitHub Pages wouldn't turn on because the repo was private (a free account needs public repos for Pages). The repo was made public, Pages → Source was set to GitHub Actions, and the site went live at `https://talnach.github.io/Neural-Cellular-Automata/`.
+
+**Lively test:** planned, then dropped. You want a wallpaper feature built into the project rather than relying on the Lively app, so the wallpaper stage is on hold (see Stage 6).
+
+---
+
+## Stage 1: Game of Life on the CPU
+
+**Commit:** `eff494d`, "chunky Game of Life on the CPU" (2026-12-01).
+
+**Goal:** a working Game of Life with big chunky cells, written in plain TypeScript so it can later serve as the reference for testing the GPU version.
+
+**Changes:**
+- **Added** `src/cpuLife.ts`: pure functions `createGrid`, `randomize`, `step` (the rules, with wrapping edges) and `resizeGrid`. The grid is a flat `Uint8Array`, one byte per cell, with a second array for the next state; the two swap each step.
+- **Rewrote** `src/main.ts`: draws with the browser's 2D canvas, 24 px cells with a 2 px black gap, white on black. The canvas backing store uses `devicePixelRatio` so it's sharp on high-DPI screens. The loop runs at a fixed 10 steps/s independent of the monitor. Resizing the window keeps the pattern (crop/pad) instead of resetting it.
+- **Updated** `CLAUDE.md` status.
+
+**Then (commit `5760e8c`):** added `CODE_GUIDE.md`, a plain-language explanation of the code for a Python developer, plus a rule in `CLAUDE.md` to keep it up to date with every change.
+
+---
+
+## Stage 2: Game of Life on the GPU
+
+**Commit:** `b3eaca5`, "Move Game of Life simulation to WebGL2" (2026-12-05).
+
+**Goal:** the same look and behaviour, but every cell computed on the graphics card, so tiny cells (down to 1 px) run smoothly. Plus an automatic check that the GPU gives exactly the same results as the CPU.
+
+**Changes:**
+- **Added** `src/gl.ts`, the WebGL2 helpers:
+  - shader compiling with readable errors (the message plus the offending line, shown on the page);
+  - `StateBuffer`: a *list* of textures plus one framebuffer, so later rules can store several textures per cell;
+  - `runPass`, to run a shader over a whole texture or the screen;
+  - `readPixelsRGBA`, for tests.
+- **Added** shaders in `src/shaders/`:
+  - `fullscreen.vert`: one triangle covering the screen, used by every pass;
+  - `life.frag`: the rule, once per cell;
+  - `display.frag`: draws cells and gaps;
+  - `copy.frag`: texture copy, used for resizing and readback.
+- **Added** `src/gpuTest.ts`: `?test=1` runs a seeded 64×48 grid through the CPU and GPU for 100 steps and shows PASS or FAIL. It passes.
+- **Rewrote** `src/main.ts`:
+  - WebGL instead of the 2D canvas, with ping-pong between two state textures;
+  - resizing copies the old state on the GPU;
+  - context loss is handled: everything is rebuilt and the grid is reseeded;
+  - temporary URL options `?cell=` and `?speed=`.
+- **Updated** `src/style.css` with the test result box. `cpuLife.ts` is unchanged; it's now the reference.
+- **Updated** `CODE_GUIDE.md` with a new GPU concepts section (texture, shader, uniform, framebuffer, pass, ping-pong) and `CLAUDE.md` with the status and file layout.
+
+**Visible difference:** none at the default 24 px. The gain is speed. Cells under 6 px get no gap.
+
+---
+
+## Stage 3: interaction and control panel
+
+**Commit:** not yet committed.
+
+**Goal:** make it playable (draw, erase, zoom, pan, control everything from a panel) while keeping the interface clean and self-explanatory for someone using it for the first time.
+
+**Changes:**
+- **Added** the dependency **lil-gui**, the small control-panel library that was already planned.
+- **Added** `src/input.ts`:
+  - left-drag paints, right-drag erases;
+  - the wheel zooms toward the cursor (1–32×);
+  - middle-drag pans, and the grid wraps around endlessly;
+  - `screenToGrid` uses the same formula as the display shader, so you always paint the cell you see;
+  - the browser's right-click menu and middle-click auto-scroll are turned off on the canvas.
+- **Added** `src/ui.ts`:
+  - **the lil-gui panel** with folders:
+    - Simulation: Pause/Resume, Step once, Speed, Generation counter;
+    - Grid: Cell size, Randomize, Clear;
+    - Brush: Size;
+    - View: Zoom, Reset view, Text size;
+  - **clarity:** a tooltip on every control, shortcut keys shown in labels, a **PAUSED** badge, Step once only enabled while paused;
+  - **help card:** explains the rules, mouse and keys; closing it is remembered;
+  - **keys:** Space, N, R, C, 0, H.
+- **Added** `src/shaders/paint.frag`: the brush as a GPU pass. It paints along the line between mouse positions, so fast strokes stay solid, and it wraps at the edges.
+- **Changed** `src/shaders/display.frag`:
+  - zoom and pan, view-only: the simulation never changes;
+  - wrapping, so the grid repeats when panning;
+  - a blue brush preview showing exactly which cells a click will hit;
+  - the gap now scales with zoom.
+- **Changed** `src/main.ts`:
+  - the app state (`settings`, `view`, `stats`);
+  - paint, clear and randomize actions;
+  - redraws on demand (`needsDraw`);
+  - connects input and the panel;
+  - `?cell=` / `?speed=` removed, replaced by the panel.
+- **Changed** `src/style.css`: help card, badge and crosshair cursor.
+- **Fix after testing:** the panel and help card were too small to read on a large or high-resolution screen. The whole UI now scales with the screen size through the CSS variable `--ui-scale` (lil-gui's own size variables are overridden). A **Text size** slider adjusts it further and is remembered.
+- **Docs:** `CODE_GUIDE.md` gained sections on `input.ts` and `ui.ts`. `CLAUDE.md` gained the status and a new rule: every feature must be clear to the user. Added `CODE_REFERENCE.md` (every file and function) and this file.
+
+**Checked:** in a headless Chrome with simulated mouse and keyboard input: painting, erasing, the brush preview, zoom toward the cursor, panning, Reset view, Step once and the Paused badge all work. `?test=1` still passes.
+
+---
+
+## Coming next
+
+- **Stage 4:** the Lenia rule: smooth, lifelike creatures, with a ring kernel, a Gaussian growth function, sliders, a rule dropdown, the Orbium preset, and a fixed grid size scaled to the screen. After that, visuals: palettes, fading trails and soft glow.
+- **Stage 6 (on hold):** wallpaper mode, to be built into the project rather than through Lively. The options will be discussed when we get there.

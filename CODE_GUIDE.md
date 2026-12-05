@@ -2,23 +2,27 @@
 
 A plain-language tour of the code: what each file does, how the pieces fit together, and the concepts behind them. Written for someone who knows Python but is new to TypeScript, WebGL and shaders.
 
-This guide is updated whenever the code changes. `CLAUDE.md` holds the plan and rules; this file explains the code as it exists now.
+This guide is updated whenever the code changes. `CLAUDE.md` holds the plan and rules; this file explains the code as it exists now. For a lookup of every function see `CODE_REFERENCE.md`; for what changed in each stage see `STAGES.md`.
 
-**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference) and Stage 2 (Game of Life on the GPU).
+**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU) and Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card).
 
 ---
 
 ## 1. The big picture
 
-The app runs Conway's Game of Life on the **GPU** (the graphics card) using WebGL2. The CPU version from Stage 1 is still there, but only as a **reference** that the GPU version is tested against.
+The app runs Conway's Game of Life on the **GPU** (the graphics card) using WebGL2. You can draw and erase cells with the mouse, zoom and pan, and control everything from a panel. The CPU version from Stage 1 is still there, but only as a **reference** that the GPU version is tested against.
 
 ```
 index.html ──loads──▶ src/main.ts ──uses──▶ src/gl.ts           (WebGL2 helpers)
    (page)            (setup + loop)  │
                                      ├──uses──▶ src/shaders/*.vert, *.frag  (programs that run on the GPU)
+                                     ├──uses──▶ src/input.ts    (mouse: paint, erase, zoom, pan)
+                                     ├──uses──▶ src/ui.ts       (lil-gui panel, keys, help card)
                                      ├──uses──▶ src/cpuLife.ts  (random start grid; CPU reference)
                                      └──uses──▶ src/gpuTest.ts  (?test=1: CPU vs GPU check)
 ```
+
+`main.ts` owns the state (settings, view, GPU textures). `input.ts` and `ui.ts` never touch the GPU themselves: they change settings or call functions that `main.ts` hands them (**callbacks**). That keeps all the GPU work in one place.
 
 What happens when the page opens:
 
@@ -37,19 +41,22 @@ The CPU no longer touches individual cells after the start. That's why tiny cell
 |---|---|---|
 | `package.json` | Project name, scripts (`dev`, `build`, `preview`) and dependencies | `requirements.txt` + `pyproject.toml` scripts |
 | `package-lock.json` | Exact installed versions of every package (auto-generated, don't edit) | a pip lock file |
-| `node_modules/` | Installed packages (git-ignored) | `.venv/` |
+| `node_modules/` | Installed packages (git-ignored). The only runtime package is **lil-gui** (the control panel). | `.venv/` |
 | `tsconfig.json` | TypeScript compiler settings (strictness, target JS version) | mypy config |
 | `vite.config.ts` | Settings for Vite, the dev server and bundler | — |
 | `index.html` | The page itself: a canvas and a script tag | — |
-| `src/style.css` | Page styling: black background, full-window canvas, error box, test result box | — |
-| `src/main.ts` | Entry point: settings, GPU setup, resize, render loop, context loss | `if __name__ == '__main__':` |
+| `src/style.css` | Page styling: black background, full-window canvas, help card, Paused badge, error and test boxes | — |
+| `src/main.ts` | Entry point: app state, GPU setup, resize, paint/clear/randomize, render loop, context loss | `if __name__ == '__main__':` |
 | `src/gl.ts` | Reusable WebGL2 helpers (shaders, textures, framebuffers, passes) | a small utility library |
+| `src/input.ts` | Mouse handling and the zoom/pan maths | an event-handler module |
+| `src/ui.ts` | The lil-gui panel, keyboard shortcuts, help card, Paused badge | a small GUI module (like a Tkinter panel) |
 | `src/cpuLife.ts` | Pure Game of Life logic on the CPU, the reference | a plain module with pure functions |
 | `src/gpuTest.ts` | The CPU-vs-GPU check, run with `?test=1` | a test file |
 | `src/shaders/fullscreen.vert` | Vertex shader: one triangle covering the whole target | — |
 | `src/shaders/life.frag` | The Game of Life rule, run once per cell | the body of `step()` |
-| `src/shaders/display.frag` | Turns cells into screen colours (cell size, gaps) | the old `draw()` |
+| `src/shaders/display.frag` | Turns cells into screen colours (cell size, gaps, zoom/pan, brush preview) | the old `draw()` |
 | `src/shaders/copy.frag` | Copies one texture into another (resize, readback) | `resizeGrid()` |
+| `src/shaders/paint.frag` | Sets cells along a brush stroke to alive or dead | — |
 | `.github/workflows/deploy.yml` | Tells GitHub how to build and publish the site | a CI config |
 | `dist/` | Build output from `npm run build` (git-ignored) | a built wheel |
 
@@ -86,9 +93,14 @@ On every push to `main`, GitHub starts a fresh Linux machine. It installs Node, 
 
 `style.css`:
 - removes the default page margin and scrollbars, and makes the background black;
-- stretches the canvas to fill the window (`width: 100%; height: 100%`);
+- stretches the canvas to fill the window (`width: 100%; height: 100%`), with a crosshair cursor. `touch-action: none` lets a finger drag paint instead of scrolling;
+- `[hidden] { display: none !important; }` makes the HTML `hidden` attribute always win, which is how `ui.ts` shows and hides the help card and badge;
+- **UI scale:** every size of the panel, help card and badge is multiplied by a CSS variable `--ui-scale` (`calc(13px * var(--ui-scale))`). `ui.ts` sets it. lil-gui reads its own sizes from CSS variables (`--font-size`, `--widget-height`, `--width`, ...); the `body .lil-gui` rule sets bigger ones, and because it is more specific than lil-gui's own `.lil-gui` rule, ours wins;
+- styles the **help card** (bottom left) and the **Paused badge** (top centre) in the same dark look as the lil-gui panel;
 - defines `.error-box`, the red message box at the top for errors, so a failure shows a message on the page instead of a silent black screen;
-- defines `.test-box` (green `.pass` / red `.fail`), the box at the bottom that shows the `?test=1` result.
+- defines `.test-box` (green `.pass` / red `.fail`), the box that shows the `?test=1` result.
+
+lil-gui brings its own CSS; we only override its size variables.
 
 ---
 
@@ -160,15 +172,27 @@ bool nextAlive = neighbours == 3 || (alive && neighbours == 2);
 ```
 GLSL looks like C: `int`, `float`, `bool`, `vec2` (2 floats), `ivec2` (2 ints), and every statement ends with `;`.
 
-### `display.frag`: the look
+### `display.frag`: the look (and the view)
 
 It runs once per **screen** pixel, not per cell. Each pixel:
 1. flips y, because the GPU's `(0, 0)` is the **bottom**-left but our row 0 is the top;
-2. divides by the cell size (`u_cellPx`) to find which cell it's in;
-3. paints black if it's in the leftover strip past the last cell, or within half a gap (`u_gapPx`) of a cell edge;
-4. otherwise paints white if the cell is alive, black if dead.
+2. works out its **grid position**: `px / u_cellPx + u_offset`. `u_cellPx` is the on-screen cell size with zoom included, and `u_offset` is the pan (which grid position sits at the top-left corner);
+3. **wraps** that position with `mod(..., size)`, so the grid repeats forever and panning past an edge shows the other side;
+4. paints black if the pixel is within half a gap (`u_gapPx`) of a cell edge (`fract()` gives the position inside the cell, like Python's `x % 1`);
+5. otherwise paints white if the cell is alive, black if dead;
+6. **brush preview:** cells within `u_brushRadius` of `u_brushCentre` are tinted blue (dark blue if dead, light blue if alive). It uses the same distance test as `paint.frag`, so the tint shows exactly what a click would paint.
 
-Palettes, zoom/pan, trails and glow will be added here later; the simulation won't need to change.
+**Zoom and pan are only here.** They change which cell each screen pixel shows, never the grid itself. Cells stay sharp at any zoom because each pixel reads exactly one cell with `texelFetch`; nothing gets blended or stretched.
+
+Palettes, trails and glow will be added here later; the simulation won't need to change.
+
+### `paint.frag`: the brush
+
+It runs once per cell, like `life.frag`, and writes a copy of the state in which every cell close enough to the brush stroke is set to `u_value` (1 = draw, 0 = erase). The stroke is a **line segment** from the previous mouse position (`u_from`) to the current one (`u_to`). A fast mouse jumps several cells between events, so painting along the line instead of at single points keeps the stroke solid.
+
+The distance is "shortest way round" the wrapped grid (`d -= size * floor(d / size + 0.5)`), so a brush at the right edge also paints the left edge, just as you see it on screen.
+
+Brush size is a diameter in cells: size 1 paints one cell, size 3 a 3×3 block, and larger sizes paint a disc.
 
 ### `copy.frag`
 
@@ -180,35 +204,59 @@ It copies a texture pixel by pixel, top-left anchored, filling anything outside 
 
 ## 8. `src/main.ts`: setup and the loop
 
-### Settings
+### App state
 
 ```ts
-const CELL_SIZE = clamp(Number(params.get('cell')) || 24, 1, 256);
-const STEPS_PER_SECOND = clamp(Number(params.get('speed')) || 10, 1, 240);
-const GAP = CELL_SIZE >= 6 ? 2 : 0;
+const settings: Settings = { paused: false, stepsPerSecond: 10, cellSize: 24, brushSize: 3 };
+const view: View = { zoom: 1, offsetX: 0, offsetY: 0 };
+const stats: Stats = { generation: 0 };
+let brushCell: [number, number] | null = null;
+let needsDraw = true;
 ```
-`params` reads the URL's query string (like `urllib.parse.parse_qs`). **Temporary** until the Stage 3 GUI: `?cell=4` sets the cell size and `?speed=30` the steps per second. `Number(null)` is `0` and `Number('abc')` is `NaN`; both count as false, so `|| 24` falls back to the default. Cells smaller than 6 px get no gap, or they'd be mostly gap.
+- `settings` is edited directly by the control panel; the loop reads it every frame. (Objects are passed by reference in TypeScript, as in Python, so `ui.ts` and `main.ts` see the same object.)
+- `view` is the zoom and pan, shared with `input.ts`.
+- `stats.generation` counts steps since the last Clear/Randomize; the panel shows it.
+- `brushCell` is where to draw the brush preview, or `null` when the mouse isn't over the canvas.
+- `needsDraw` says "redraw on the next frame even though no step happened", for example after painting, zooming or moving the mouse while paused.
+
+The only URL option left is `?test=1`. The temporary `?cell=` / `?speed=` from Stage 2 are replaced by the panel.
 
 ### GPU resources
 
-`initGL()` gets the context and compiles three programs: `lifeProgram`, `displayProgram` and `copyProgram`. `current` and `next` are the two ping-pong `StateBuffer`s.
+`initGL()` gets the context and compiles four programs: `lifeProgram`, `displayProgram`, `copyProgram` and `paintProgram`. `current` and `next` are the two ping-pong `StateBuffer`s.
 
 ### `resize()`
 
-It runs at startup and whenever the window changes size:
+It runs at startup, whenever the window changes size, and when the **Cell size** slider moves:
 1. sets the canvas backing store to window size × `devicePixelRatio` (see *CSS pixels vs device pixels* below);
-2. computes the grid size: `floor(window width / CELL_SIZE)`, capped at the GPU's `MAX_TEXTURE_SIZE`;
-3. **first time:** makes a random grid on the CPU with `cpuLife.ts`, multiplies it by 255 and uploads it as a texture;
+2. computes the grid size: `floor(window width / settings.cellSize)`, capped at the GPU's `MAX_TEXTURE_SIZE`;
+3. **first time:** makes a random grid on the CPU with `cpuLife.ts` (`uploadGrid`), multiplies it by 255 and uploads it as a texture;
    **size changed:** creates a new texture and copies the old cells into it with `copy.frag`, so the pattern survives;
 4. makes sure `next` has the matching size, then draws.
 
-### `simulateStep()` and `draw()`
+### The GPU actions
+
+Each one is a single pass followed by a ping-pong swap:
 
 ```ts
-runPass(gl, lifeProgram, next, { u_state: current.textures[0] });   // compute next generation
-[current, next] = [next, current];                                  // swap (ping-pong)
+// simulateStep(): compute the next generation
+runPass(gl, lifeProgram, next, { u_state: current.textures[0] });
+[current, next] = [next, current];
 ```
-`draw()` runs `displayProgram` with the screen as the target, passing the cell size, gap and canvas height (in device pixels) as uniforms.
+- `paint(from, to, alive)` runs `paintProgram` the same way, passing the stroke ends, the brush radius and 1 or 0 as uniforms.
+- `resetCells(random)` (used by Randomize and Clear) builds a new grid on the CPU, random or empty, uploads it, and resets the generation count.
+
+### `draw()`
+
+It runs `displayProgram` with the screen as the target. It passes, in device pixels:
+- the on-screen cell size, `cellSize × zoom`;
+- the gap, 1/12 of a cell (2 px at 24 px), which grows with zoom; cells under 6 px get no gap;
+- the pan offset and the canvas height;
+- the brush preview position and radius (radius 0 hides it).
+
+### Wiring input and the panel
+
+At the bottom, `main.ts` calls `setupInput(canvas, view, {...})` and `createUI(settings, view, stats, {...})`. The `{...}` objects are the callbacks: small functions such as `paint: (from, to, alive) => ...` that the other modules call when something happens. Every GPU action goes through `safely()`, which shows any error on the page instead of failing silently.
 
 ### CSS pixels vs device pixels
 
@@ -222,7 +270,7 @@ On a high-DPI screen (for example a laptop at 150% scaling) one CSS pixel is 1.5
 
 `requestAnimationFrame(frame)` asks the browser to call `frame()` before the next screen refresh, usually 60 times per second. It pauses automatically when the tab is hidden.
 
-The simulation runs at its **own** speed (default 10 steps per second), whatever the monitor's refresh rate. The loop adds up elapsed time and takes a step every time `1000 / STEPS_PER_SECOND` ms has built up, at most 5 per frame, so it doesn't run hundreds of steps at once after the tab was in the background. It only redraws when at least one step happened.
+The simulation runs at its **own** speed (the Speed slider, default 10 steps per second), whatever the monitor's refresh rate. The loop adds up elapsed time and takes a step every time `1000 / settings.stepsPerSecond` ms has built up, at most 5 per frame, so it doesn't run hundreds of steps at once after the tab was in the background. While paused, the time collected is thrown away. It redraws when a step happened or `needsDraw` is set.
 
 ### Context loss
 
@@ -238,7 +286,79 @@ Everything that can fail (no WebGL2, a shader compile error, an unusable texture
 
 ---
 
-## 9. `src/cpuLife.ts`: the CPU reference
+## 9. `src/input.ts`: the mouse
+
+### Two kinds of coordinates
+
+- **Screen:** CSS pixels from the top-left of the window (`event.clientX`, `event.clientY`).
+- **Grid:** position in cells, as a float. `(5.5, 3.5)` is the centre of cell `(5, 3)`. It isn't wrapped, so after panning it can be negative or bigger than the grid; the shaders wrap it.
+
+```ts
+export function screenToGrid(view, cellSize, x, y) {
+  const s = cellSize * view.zoom;            // on-screen cell size
+  return [x / s + view.offsetX, y / s + view.offsetY];
+}
+```
+This is the same formula `display.frag` uses, so the cell you click is exactly the cell you see under the cursor.
+
+### Zoom toward the cursor
+
+`zoomAt()` remembers which grid point is under the mouse, changes the zoom, then moves the offset so that the same grid point is under the mouse again. That's why the wheel zooms into the spot you point at instead of into the corner. Zoom is limited to 1×–32×.
+
+`wrapView()` keeps the offset between 0 and the grid size. Because the grid wraps, this changes nothing on screen; it just stops the numbers growing forever.
+
+### Events
+
+`setupInput()` registers **event listeners**: functions the browser calls when something happens, like connecting a callback to a button in Tkinter.
+
+- **`pointerdown`**: which button? `0` = left (paint), `2` = right (erase), `1` = middle (pan). Paints one dot straight away, then calls `setPointerCapture` so the drag keeps working even if the mouse leaves the canvas.
+- **`pointermove`**: while painting, it paints a stroke from the last cell to the new one, only when the cell actually changed. While panning, it shifts the offset by the mouse movement divided by the cell size. Otherwise it just moves the brush preview.
+- **`pointerup` / `pointercancel`**: end the drag.
+- **`pointerleave`**: hide the brush preview.
+- **`wheel`**: zoom by `exp(-deltaY × 0.0015)`, about 1.16× per wheel notch, smooth on touchpads too. `preventDefault()` stops the page from scrolling; it only works because the listener is registered with `{ passive: false }`.
+- **`contextmenu`** and middle-button **`mousedown`**: `preventDefault()` turns off the right-click menu and the browser's middle-click auto-scroll, since those buttons are ours now.
+
+"Pointer" events cover mouse, pen and touch in one API, so a finger drag paints too.
+
+---
+
+## 10. `src/ui.ts`: panel, keys and help
+
+### lil-gui in one paragraph
+
+lil-gui builds a panel from a plain object. `gui.add(settings, 'stepsPerSecond', 1, 120, 1)` makes a slider from 1 to 120 that reads and writes `settings.stepsPerSecond` directly. If the property is a **function**, `add` makes a button that calls it. `.name('...')` sets the label, `.onChange(fn)` runs `fn` after a change, `.listen()` keeps the display in sync when the value changes elsewhere, and `.disable()` makes it read-only. `gui.addFolder('Grid')` groups controls under a collapsible heading.
+
+### The panel
+
+| Folder | Controls |
+|---|---|
+| Simulation | Pause/Resume `[Space]`, Step once `[N]` (only enabled while paused), Speed, Generation (read-only) |
+| Grid | Cell size (rebuilds the grid but keeps the pattern), Randomize `[R]`, Clear `[C]` |
+| Brush | Size (cells) |
+| View | Zoom, Reset view `[0]`, Text size |
+| — | Show / hide help `[H]` |
+
+Every control has a **tooltip** (shown when you hover it), set with the small `tip()` helper through the HTML `title` attribute. Shortcut keys are written in the button labels.
+
+**The Zoom slider** uses a `get`/`set` pair (TypeScript's version of a Python `@property` with a setter). Reading `zoomProxy.zoom` returns `view.zoom`, so the slider follows wheel zooming; setting it calls `actions.setZoom()`, which zooms around the centre of the screen.
+
+**Pause** flips `settings.paused` and then `refreshPaused()` updates everything that shows it: the button label (`❚❚ Pause` / `▶ Resume`), whether Step once is enabled, and the **Paused badge** at the top of the screen.
+
+### UI size
+
+`applyUiScale()` sets `--ui-scale` (see `style.css`). It starts from the window size, so bigger or higher-resolution screens get a bigger UI: about 1.2× in a 1080p window, about 2.4× on a 4K screen at 100% Windows scaling, never below 1×. The **Text size** slider multiplies that. Its value is saved in `localStorage`, and the scale is recomputed when the window is resized.
+
+### Help card
+
+A small HTML card (bottom left) that explains the mouse and keys, plus one tip. It's created with `innerHTML` (a string of HTML). The × button or `H` hides it, and the choice is remembered in **`localStorage`** (a small key-value store the browser keeps per site, like a tiny persistent dict), so it stays hidden on the next visit.
+
+### Keyboard shortcuts
+
+One `keydown` listener on the window looks up the key in a dict of handlers: Space, N, R, C, 0, H. It ignores keys while Ctrl/Alt/Cmd is held (browser shortcuts) and while you're typing a number into a panel field. It also removes focus from any panel button first; otherwise Space would press the focused button as well and pause twice.
+
+---
+
+## 11. `src/cpuLife.ts`: the CPU reference
 
 Unchanged since Stage 1. It's **pure**: no canvas, no DOM, no global state. The app uses only `createGrid` and `randomize` (to make the random starting grid); `gpuTest.ts` uses `step` as the reference.
 
@@ -287,7 +407,7 @@ dst[row + x] = neighbours === 3 || (alive && neighbours === 2) ? 1 : 0;
 
 ---
 
-## 10. `src/gpuTest.ts`: the CPU-vs-GPU check
+## 12. `src/gpuTest.ts`: the CPU-vs-GPU check
 
 Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runGpuTest()`:
 
@@ -301,7 +421,7 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 
 ---
 
-## 11. TypeScript ↔ Python quick reference
+## 13. TypeScript ↔ Python quick reference
 
 | TypeScript | Python |
 |---|---|
@@ -326,7 +446,7 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 
 ---
 
-## 12. Glossary
+## 14. Glossary
 
 - **DOM**: the browser's object model of the page (elements like `<canvas>`, `<div>`). `document.getElementById` reaches into it.
 - **devicePixelRatio**: real screen pixels per CSS pixel.
@@ -341,3 +461,8 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 - **NEAREST filtering**: reading a texture never blends neighbouring pixels.
 - **Readback**: copying data from the GPU back to the CPU (`readPixels`). Slow, so only used for tests and checks.
 - **Context loss**: the browser dropping the GPU connection; everything on the GPU must be rebuilt.
+- **Callback**: a function you hand to other code so it can call you back later, e.g. `paint: (from, to, alive) => ...` passed to `setupInput`.
+- **Event listener**: a callback the browser calls when something happens (`pointerdown`, `wheel`, `keydown`, `resize`).
+- **Pointer capture**: asking the browser to keep sending one pointer's events to an element during a drag, even outside it.
+- **View (zoom/pan)**: what part of the grid is on screen and how big. View-only: it never changes the cells.
+- **localStorage**: a small key-value store the browser keeps per site; survives page reloads.
