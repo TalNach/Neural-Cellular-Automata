@@ -24,6 +24,7 @@ The goal is something that looks impressive, is fun to play with, and can be sha
 - Don't add dependencies without saying why. Currently planned: `lil-gui` only.
 - Never put API keys or secrets in the code.
 - At the end of each stage, update **Current status** below and add any new settled choices to **Decisions**.
+- **Keep `CODE_GUIDE.md` up to date.** It explains the code in plain language for a Python developer (what each file does, how they connect, new concepts). Whenever code is added or changed, update the relevant sections in the same change, and update its "Covers" line.
 
 ## Non-goals
 
