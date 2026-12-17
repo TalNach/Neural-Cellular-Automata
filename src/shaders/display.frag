@@ -3,12 +3,20 @@
 // Runs once per SCREEN pixel (not per cell). Each pixel works out which cell
 // it shows (taking zoom and pan into account) and whether it sits in the gap
 // between cells. Zoom and pan only change what we look at, never the grid.
-// Palettes, trails and glow will be added here later.
+//
+// The look (Stage 4b): a cell's brightness is the larger of its value and
+// its trail (trail.frag). The colour comes from the palette, a 256 x 1
+// lookup texture (see look.ts). On top of that we add the glow: a blurred
+// copy of the brightness (blur.frag), which also lights up the gaps.
 
 precision highp float;
 precision highp int;
 
 uniform sampler2D u_state;    // the grid, one texel per cell
+uniform sampler2D u_trail;    // fading trails, same size as the grid (red channel)
+uniform sampler2D u_palette;  // 256 x 1 colour lookup table
+uniform sampler2D u_glowTex;  // blurred brightness, same size as the grid, LINEAR filtered
+uniform float u_glow;         // glow strength; 0 = off
 uniform float u_cellPx;       // on-screen cell size in device pixels (zoom included)
 uniform float u_gapPx;        // gap between cells in device pixels (0 = no gap)
 uniform vec2 u_offset;        // which grid position is at the top-left corner, in cells (pan)
@@ -22,6 +30,12 @@ out vec4 outColor;
 vec2 wrappedDelta(vec2 a, vec2 b, vec2 size) {
   vec2 d = b - a;
   return d - size * floor(d / size + 0.5);
+}
+
+// The palette colour for a value 0..1. texelFetch reads one exact texel of
+// the lookup table, so 0.0 is texel 0 (background) and 1.0 is texel 255.
+vec3 paletteColor(float value) {
+  return texelFetch(u_palette, ivec2(int(clamp(value, 0.0, 1.0) * 255.0 + 0.5), 0), 0).rgb;
 }
 
 void main() {
@@ -44,18 +58,34 @@ void main() {
                any(greaterThanEqual(inCell, vec2(u_cellPx - halfGap)));
 
   // The cell's value: 0 or 1 for Life, anything in between for Lenia.
-  // Shown as brightness: 0 = black, 1 = white.
+  // Its trail keeps it lit for a while after it dies, so show the larger.
   float value = clamp(texelFetch(u_state, cell, 0).r, 0.0, 1.0);
-  vec3 color = vec3(value);
+  float shown = max(value, texelFetch(u_trail, cell, 0).r);
+  // Gaps show the palette's background colour (value 0).
+  vec3 color = inGap ? paletteColor(0.0) : paletteColor(shown);
+
+  // Glow: read the blurred brightness. texture() (unlike texelFetch) uses
+  // the texture's LINEAR filtering, which blends the 4 nearest texels, so
+  // the glow is smooth instead of blocky. Coordinates are 0..1 across the
+  // grid; the texture's REPEAT wrapping makes the glow wrap at the edges.
+  if (u_glow > 0.0) {
+    float blurred = texture(u_glowTex, gridPos / sizeF).r;
+    // 1 - exp(-x) rises quickly and then levels off at 1, so dense areas
+    // don't turn into a flat white blob.
+    float amount = 1.0 - exp(-u_glow * blurred * 4.0);
+    vec3 glowColor = paletteColor(mix(0.5, 1.0, blurred));
+    // "Screen" blend: brightens like light on light, never past white.
+    color = 1.0 - (1.0 - color) * (1.0 - glowColor * amount);
+  }
 
   // Brush preview: tint the cells the brush would paint, using the same
   // distance test as paint.frag. Dark blue for empty, light blue for full.
   if (u_brushRadius > 0.0) {
     vec2 d = wrappedDelta(u_brushCentre, vec2(cell) + 0.5, sizeF);
     if (length(d) <= u_brushRadius + 0.001) {
-      color = mix(vec3(0.16, 0.26, 0.45), vec3(0.70, 0.82, 1.0), value);
+      if (!inGap) color = mix(vec3(0.16, 0.26, 0.45), vec3(0.70, 0.82, 1.0), value);
     }
   }
 
-  outColor = vec4(inGap ? vec3(0.0) : color, 1.0);
+  outColor = vec4(color, 1.0);
 }

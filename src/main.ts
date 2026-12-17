@@ -7,11 +7,14 @@ import {
   deleteStateBuffer,
   getWebGL2,
   r32fSpec,
+  rgba8Spec,
   runPass,
+  setLinearFiltering,
   type StateBuffer,
 } from './gl';
 import { runGpuTest } from './gpuTest';
 import { setupInput, wrapView, zoomAt, type View } from './input';
+import { PALETTE_NAMES, buildPaletteLUT, trailFade } from './look';
 import { leniaRule } from './rules/lenia';
 import { lifeRule } from './rules/life';
 import type { Rule, RuleHost } from './rules/rule';
@@ -21,6 +24,8 @@ import displaySource from './shaders/display.frag?raw';
 import copySource from './shaders/copy.frag?raw';
 import paintSource from './shaders/paint.frag?raw';
 import stampSource from './shaders/stamp.frag?raw';
+import trailSource from './shaders/trail.frag?raw';
+import blurSource from './shaders/blur.frag?raw';
 
 // Sets everything up, connects input and UI, and runs the loop. The
 // simulation itself lives in the rule modules (src/rules/) and their
@@ -39,6 +44,7 @@ const settings: Settings = {
   paused: false,
   stepsPerSecond: rule.defaults.stepsPerSecond,
   brushSize: rule.defaults.brushSize,
+  look: { ...rule.defaults.look }, // a copy: the panel edits it
 };
 const view: View = { zoom: 1, offsetX: 0, offsetY: 0 };
 const stats: Stats = { generation: 0 };
@@ -68,11 +74,20 @@ let displayProgram: Program;
 let copyProgram: Program;
 let paintProgram: Program;
 let stampProgram: Program;
+let trailProgram: Program;
+let blurProgram: Program;
+// One 256 x 1 colour lookup texture per palette, by name.
+const paletteTextures = new Map<string, WebGLTexture>();
 // Stamp patterns uploaded as small textures, made once per pattern.
 const patternTextures = new Map<number[][], WebGLTexture>();
 // Ping-pong: each step reads `current` and writes `next`, then they swap.
 let current: StateBuffer | null = null;
 let next: StateBuffer | null = null;
+// Display-only buffers, the same size as the grid (see resetLookBuffers).
+let trail: StateBuffer | null = null; // fading trails (ping-pong with trailNext)
+let trailNext: StateBuffer | null = null;
+let glowTmp: StateBuffer | null = null; // glow after the horizontal blur
+let glow: StateBuffer | null = null; // glow after both blurs, read by the display
 
 /** Create the shared programs and let every rule build its own. Startup and context restore. */
 function initGL(): void {
@@ -81,11 +96,36 @@ function initGL(): void {
   copyProgram = new Program(gl, vertexSource, copySource, 'copy.frag');
   paintProgram = new Program(gl, vertexSource, paintSource, 'paint.frag');
   stampProgram = new Program(gl, vertexSource, stampSource, 'stamp.frag');
+  trailProgram = new Program(gl, vertexSource, trailSource, 'trail.frag');
+  blurProgram = new Program(gl, vertexSource, blurSource, 'blur.frag');
   patternTextures.clear(); // old textures died with the old context
+  paletteTextures.clear();
+  for (const name of PALETTE_NAMES) {
+    paletteTextures.set(name, createTexture(gl, 256, 1, rgba8Spec(gl), buildPaletteLUT(name)));
+  }
   RULES.forEach((r) => r.init(gl, vertexSource));
   // Old buffers (if any) died with the old context.
   current = null;
   next = null;
+  trail = trailNext = glowTmp = glow = null;
+}
+
+/**
+ * (Re)create the display-only buffers at the grid's size, all empty: trails
+ * start fresh. RGBA8 because it can always be rendered into and filtered;
+ * 8 bits per value is plenty for something only shown on screen. Called
+ * whenever the grid is replaced (new grid, regrid, Clear/Randomize/presets).
+ */
+function resetLookBuffers(): void {
+  for (const b of [trail, trailNext, glowTmp, glow]) if (b) deleteStateBuffer(gl, b);
+  trail = trailNext = glowTmp = glow = null;
+  if (!current) return;
+  const make = () => createStateBuffer(gl, current!.width, current!.height, [rgba8Spec(gl)]);
+  trail = make();
+  trailNext = make();
+  glowTmp = make();
+  glow = make();
+  setLinearFiltering(gl, glow.textures[0]); // smooth when stretched over big cells
 }
 
 /** The rule's wanted grid size, limited to what the GPU allows. */
@@ -112,6 +152,7 @@ function freshGrid(): void {
   if (current) deleteStateBuffer(gl, current);
   current = createStateBuffer(gl, w, h, [rule.stateSpec()], [rule.makeCells(w, h, true)]);
   matchNext();
+  resetLookBuffers();
   stats.generation = 0;
   wrapView(view, w, h);
   needsDraw = true;
@@ -131,6 +172,7 @@ function regrid(): void {
   deleteStateBuffer(gl, current);
   current = resized;
   matchNext();
+  resetLookBuffers();
   wrapView(view, w, h);
   needsDraw = true;
 }
@@ -142,6 +184,7 @@ function loadCells(make: (width: number, height: number) => ArrayBufferView): vo
   const fresh = createStateBuffer(gl, width, height, [rule.stateSpec()], [make(width, height)]);
   deleteStateBuffer(gl, current);
   current = fresh;
+  resetLookBuffers();
   stats.generation = 0;
   needsDraw = true;
 }
@@ -180,6 +223,8 @@ function switchRule(id: string): boolean {
   settings.ruleId = rule.id;
   settings.stepsPerSecond = rule.defaults.stepsPerSecond;
   settings.brushSize = rule.defaults.brushSize;
+  // Copy into the existing object: the panel's controls are bound to it.
+  Object.assign(settings.look, rule.defaults.look);
   view.zoom = 1;
   view.offsetX = 0;
   view.offsetY = 0;
@@ -193,6 +238,16 @@ function simulateStep(): void {
   rule.step(gl, current, next);
   [current, next] = [next, current]; // swap
   stats.generation++;
+  updateTrails();
+}
+
+/** After a step: fold the new cell values into the fading trails (trail.frag). */
+function updateTrails(): void {
+  if (!current || !trail || !trailNext) return;
+  runPass(gl, trailProgram, trailNext, { u_state: current.textures[0], u_trail: trail.textures[0] }, () => {
+    trailProgram.setFloat('u_fade', trailFade(settings.look.trailLength));
+  });
+  [trail, trailNext] = [trailNext, trail];
 }
 
 /** Paint or erase along a stroke (cell centres), as one GPU pass. */
@@ -209,6 +264,18 @@ function paint(from: [number, number], to: [number, number], alive: boolean): vo
     paintProgram.setFloat('u_seed', Math.random() * 1000);
   });
   [current, next] = [next, current];
+  // Erasing also wipes the trails under the brush, or erased cells would
+  // still show as their trail (the trail only fades when steps happen).
+  if (!alive && trail && trailNext) {
+    runPass(gl, paintProgram, trailNext, { u_state: trail.textures[0] }, () => {
+      paintProgram.setVec2('u_from', from[0], from[1]);
+      paintProgram.setVec2('u_to', to[0], to[1]);
+      paintProgram.setFloat('u_radius', settings.brushSize * 0.5);
+      paintProgram.setFloat('u_value', 0);
+      paintProgram.setInt('u_noise', 0);
+    });
+    [trail, trailNext] = [trailNext, trail];
+  }
   needsDraw = true;
 }
 
@@ -243,8 +310,27 @@ function stampAlong(from: [number, number], to: [number, number], pattern: numbe
   needsDraw = true;
 }
 
+/**
+ * Glow, part 1: blur the brightness (cells and trails) at grid size, first
+ * horizontally into glowTmp, then vertically into glow (blur.frag).
+ */
+function updateGlow(): void {
+  if (!current || !trail || !glowTmp || !glow) return;
+  const sigma = settings.look.glowSize;
+  runPass(gl, blurProgram, glowTmp, { u_a: current.textures[0], u_b: trail.textures[0] }, () => {
+    blurProgram.setVec2('u_dir', 1, 0);
+    blurProgram.setFloat('u_sigma', sigma);
+  });
+  // Second pass: both inputs are the first pass's result.
+  runPass(gl, blurProgram, glow, { u_a: glowTmp.textures[0], u_b: glowTmp.textures[0] }, () => {
+    blurProgram.setVec2('u_dir', 0, 1);
+    blurProgram.setFloat('u_sigma', sigma);
+  });
+}
+
 function draw(): void {
-  if (!current) return;
+  if (!current || !trail || !glow) return;
+  if (settings.look.glow > 0) updateGlow();
   const dpr = window.devicePixelRatio || 1;
   const screenCell = cellSize() * view.zoom; // on-screen cell size, CSS px
   // Gap is 1/12 of a cell (2 px at 24 px) and grows with zoom; tiny cells
@@ -253,13 +339,20 @@ function draw(): void {
   // Brush preview size: the stamp's size for stamp brushes, else the brush size.
   const brush = rule.brush();
   const previewRadius = brush.kind === 'stamp' ? brush.pattern.length / 2 : settings.brushSize / 2;
-  runPass(gl, displayProgram, null, { u_state: current.textures[0] }, () => {
+  const inputs = {
+    u_state: current.textures[0],
+    u_trail: trail.textures[0],
+    u_palette: paletteTextures.get(settings.look.palette) ?? paletteTextures.get('Classic')!,
+    u_glowTex: glow.textures[0],
+  };
+  runPass(gl, displayProgram, null, inputs, () => {
     displayProgram.setFloat('u_cellPx', screenCell * dpr);
     displayProgram.setFloat('u_gapPx', gap * dpr);
     displayProgram.setVec2('u_offset', view.offsetX, view.offsetY);
     displayProgram.setFloat('u_canvasHeight', canvas.height);
     displayProgram.setVec2('u_brushCentre', brushCell?.[0] ?? 0, brushCell?.[1] ?? 0);
     displayProgram.setFloat('u_brushRadius', brushCell ? previewRadius : 0);
+    displayProgram.setFloat('u_glow', settings.look.glow);
   });
   needsDraw = false;
 }
@@ -374,6 +467,9 @@ createUI(settings, view, stats, RULES, ruleHost, {
     view.zoom = 1;
     view.offsetX = 0;
     view.offsetY = 0;
+    needsDraw = true;
+  },
+  redraw: () => {
     needsDraw = true;
   },
   setZoom: (zoom) => {

@@ -64,6 +64,7 @@ src/
   gl.ts            // WebGL2 helpers: compile/link shaders, textures, framebuffers, full-screen triangle, context-loss handling
   input.ts         // mouse painting/erasing, zoom and pan
   ui.ts            // lil-gui panel, presets, URL sharing
+  look.ts          // palettes (colour stops -> lookup table), Look settings type, trail fade
   editor.ts        // live rule editor (filter weights + activation code box, recompile)
   wallpaper.ts     // ?wallpaper=1 mode
   cpuLife.ts       // CPU reference Game of Life, used to test the GPU version
@@ -81,7 +82,9 @@ src/
     life.frag      // Game of Life rule
     lenia.frag     // Lenia rule
     neural.frag    // 3x3 filter + activation function (template; activation code injected)
-    display.frag   // colouring, gaps, trails, glow, zoom/pan
+    trail.frag     // display-only fading trails, updated after each step
+    blur.frag      // one direction of the separable Gaussian blur for the glow
+    display.frag   // colouring (palette), gaps, trails, glow, zoom/pan
 ```
 
 Shaders live in `.frag` files and are imported as strings with Vite's `?raw` import.
@@ -108,6 +111,10 @@ These are settled. Don't change them without asking.
 - **Rules are modules** in `src/rules/` implementing the `Rule` interface; `main.ts` must stay rule-agnostic. A new rule = one rule file + its shader + an entry in `RULES`.
 - **Lenia grid:** width is the Grid width setting; height = width × window height / window width, computed when the grid is (re)built. Window resizes don't change it; the display stretches it to the window width (the grid wraps if the window gets taller).
 - **Lenia brush defaults to placing Orbium creatures**, because with Orbium's parameters random noise almost never survives (CPU experiment, Stage 4a). The noise brush stays as an option.
+- **The look is display-only and per rule:** palette, trails and glow never affect the simulation. Each rule has a default look in `defaults.look`, applied on rule switch (Life: Classic, no trails, no glow; Lenia: Lenia palette, glow 0.6).
+- **Trails** live in a display-only RGBA8 texture at grid size, updated once per simulation step (not per frame) with `max(value, trail × fade − 1.5/255)`. Erasing also clears trails under the brush; replacing the grid resets them.
+- **Glow** is a separable Gaussian blur at grid size, computed at draw time. The glow texture is the one exception to NEAREST: it uses **LINEAR** filtering so the halo is smooth. State textures stay NEAREST.
+- **Palettes** are 256×1 RGBA8 lookup textures read with `texelFetch`. Gaps use the palette's background colour.
 - **Lenia uses Bert Chan's original formulas:** kernel core `exp(4 - 1/(r(1-r)))`, growth `2·exp(-(u-μ)²/(2σ²)) - 1`, update `clamp(A + dt·G, 0, 1)`.
 
 ## Testing
@@ -135,7 +142,7 @@ Optional later:
 
 ## Current status
 
-**Current stage:** 4a done (Lenia + rule modules). Next: Stage 4b (visuals: palettes, trails, glow).
+**Current stage:** 4b done (palettes, trails, glow). Next: Stage 5 (live rule editor / Neural rule).
 
 - Stage 0: Vite 8 + TypeScript 7 project, `base: './'`, GitHub Pages workflow (`.github/workflows/deploy.yml`). Pages deploy is live at `https://talnach.github.io/Neural-Cellular-Automata/` (repo made public; Pages needs that on a free account).
 - **Wallpaper on hold (Stage 6):** the user wants a built-in wallpaper feature rather than relying on Lively, and has put it aside for now. The Lively smoke test is dropped. When resumed, discuss options first (e.g. our own small desktop wrapper app that places the page behind the desktop icons); this would change the Non-goals/Tech stack, so ask before doing it.
@@ -143,3 +150,4 @@ Optional later:
 - Stage 2: `src/gl.ts` (context, `Program` with readable compile errors, `StateBuffer` = list of textures + one framebuffer, `runPass`, `readPixelsRGBA`), shaders `fullscreen.vert`, `life.frag`, `display.frag`, `copy.frag`. Resize copies the old state on the GPU (no reset). Context loss rebuilds everything and reseeds randomly. `?test=1` runs `gpuTest.ts` (64×48, seed 12345, 100 steps) and shows PASS/FAIL; it passes. Gap is 2 px for cells ≥ 6 px, none below.
 - Stage 3: `src/input.ts` (left-drag paint, right-drag erase, wheel zoom toward cursor 1–32×, middle-drag pan with wrap; `screenToGrid` uses the same maths as `display.frag`), `src/ui.ts` (lil-gui panel with folders Simulation / Grid / Brush / View, tooltips on every control, shortcuts Space/N/R/C/0/H, help card remembered in localStorage, Paused badge, UI scaled by screen size via `--ui-scale` plus a saved Text size slider), `paint.frag` (stroke = segment between mouse positions, wraps). `display.frag` does zoom/pan/wrap and a blue brush preview; the gap is 1/12 of the on-screen cell (grows with zoom, none under 6 px). The temporary `?cell=` / `?speed=` options are gone. Checked in headless Chrome with simulated mouse/keys: paint, erase, zoom, pan, reset, step, pause badge all work; `?test=1` still passes.
 - Stage 4a: rule modules in `src/rules/` (`Rule` interface; `main.ts` is rule-agnostic; Rule dropdown + one panel folder per rule). Lenia: `lenia.frag` + `cpuLenia.ts` (exponential kernel core, Gaussian growth, Chan's formulas), RGBA32F state via `floatStateSpec` (16F fallback), kernel as R32F texture, sliders R/μ/σ/dt, Grid width 128–512 (default 256), Load Orbium preset. Lenia brush defaults to stamping Orbiums (`stamp.frag`), noise brush optional. `?test=1` passes for both rules; Orbium verified to glide in headless Chrome.
+- Stage 4b: `src/look.ts` (6 palettes: Classic, Fire, Ocean, Viridis, Neon, Lenia; LUT builder; trail fade), `trail.frag`, `blur.frag`, palette/trail/glow in `display.frag`, `setLinearFiltering` in `gl.ts`. Panel **Look** folder (Palette [P], Trail length, Glow strength, Glow size) with per-rule defaults. Verified with headless Chrome screenshots; `?test=1` still passes.

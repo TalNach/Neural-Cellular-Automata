@@ -132,7 +132,7 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ## Stage 4a: Lenia
 
-**Commit:** not yet committed.
+**Commit:** `81faf5d`, "Add Lenia rule and modularize simulations" (2026-12-05).
 
 **Goal:** add Lenia, a smooth Game of Life with gliding, lifelike creatures, as a second rule you can switch to. On the way, restructure the code so every rule is a self-contained module, which makes the Neural rule in Stage 5 easy to add.
 
@@ -174,7 +174,57 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ---
 
+## Stage 4b: Visuals (palettes, trails, glow)
+
+**Commit:** not yet committed.
+
+**Goal:** make it look good: colour palettes, fading trails behind moving cells, and a soft glow. All of it is display-only, so the rules and the CPU-vs-GPU test don't change.
+
+**Changes:**
+- **Added** `src/look.ts`: the `Look` settings type (palette, trail length, glow strength, glow size), six palettes as colour stops (Classic, Fire, Ocean, Viridis, Neon, Lenia), `buildPaletteLUT()` (stops → 256 colours) and `trailFade()` (trail length → fade per step, 5% left after the given number of steps).
+- **Added shaders:**
+  - `trail.frag`: after each step, `trail = max(value now, old trail × fade − 1.5/255)`. The small subtraction makes sure 8-bit trails always reach zero instead of leaving faint ghosts;
+  - `blur.frag`: a 1D Gaussian blur along one direction, wrapping at the edges. It's run twice (horizontal, then vertical) to make the glow.
+- **Changed** `display.frag`:
+  - colours come from the palette lookup texture (`texelFetch` at value × 255);
+  - shows `max(value, trail)`;
+  - adds the glow with a "screen" blend (`1 − exp(−strength × blur × 4)`, so dense areas don't turn into a white blob);
+  - gaps take the palette's background colour, and the glow also lights them up.
+- **Changed** `src/main.ts`:
+  - palette textures made at startup;
+  - display-only RGBA8 buffers at grid size: `trail` / `trailNext` (ping-pong) and `glowTmp` / `glow`, recreated by `resetLookBuffers()` whenever the grid is replaced;
+  - `updateTrails()` after every step;
+  - `updateGlow()` (two blur passes) before drawing, only when glow is on;
+  - erasing also clears trails under the brush;
+  - rule switches apply the rule's default look.
+- **Changed** `src/gl.ts`: `setLinearFiltering()`, used only for the glow texture so the halo is smooth when stretched over big cells.
+- **Changed** `src/rules/rule.ts`, `life.ts`, `lenia.ts`: `defaults.look`. Life keeps its classic look (white on black, no trails, no glow); Lenia uses the Lenia palette with glow 0.6, size 4.
+- **Changed** `src/ui.ts`:
+  - a **Look** folder: Palette `[P]`, Trail length (steps), Glow strength, Glow size (cells), each with a tooltip;
+  - the **P** key cycles palettes;
+  - the help card lists `P` and its tip points to the Look folder.
+
+**Choices made along the way:**
+- **Trails update per step, not per frame,** so their length is in generations and looks the same at any speed or monitor refresh rate.
+- **The glow is blurred at grid size, not screen size,** which is far cheaper (one 24 px Life cell covers 576 screen pixels). LINEAR filtering keeps it smooth on screen.
+- **The glow is computed at draw time** (not per step), so painting while paused glows immediately.
+- **Trails restart** after Clear, Randomize, presets, grid size changes and rule switches.
+
+**Checked:**
+- `npm run build` is clean.
+- `?test=1`: Life PASS and Lenia PASS (unchanged).
+- In headless Chrome (screenshots):
+  - Life starts with exactly the old look;
+  - Fire + trails 20 shows dying cells fading through red;
+  - glow 1 gives a smooth halo that also covers the gaps;
+  - `P` switches Fire → Ocean;
+  - erasing while paused removes the cells and their trails;
+  - switching to Lenia applies the Lenia palette and glow, and Orbiums leave wispy trails (trail 30, Neon, glow 1.5);
+  - switching back to Game of Life restores the classic look.
+
+---
+
 ## Coming next
 
-- **Stage 4b:** visuals: colour palettes (Lenia looks much better in colour), fading trails and soft glow, all in `display.frag`.
+- **Stage 5:** the live rule editor: a "Neural" rule (3×3 filter + activation function typed as GLSL), recompiled on change.
 - **Stage 6 (on hold):** wallpaper mode, to be built into the project rather than through Lively. The options will be discussed when we get there.

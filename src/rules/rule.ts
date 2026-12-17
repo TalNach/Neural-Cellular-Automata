@@ -5,6 +5,7 @@
 
 import type { Controller, GUI } from 'lil-gui';
 import type { StateBuffer, TextureSpec } from '../gl';
+import type { Look } from '../look';
 
 /**
  * What left-drag paints:
@@ -34,8 +35,8 @@ export interface Rule {
   readonly helpText: string;
   /** Help card text for left-drag, e.g. "Draw live cells". */
   readonly paintLabel: string;
-  /** Speed and brush size to use when switching to this rule. */
-  readonly defaults: { stepsPerSecond: number; brushSize: number };
+  /** Speed, brush size and look (palette, trails, glow) to use when switching to this rule. */
+  readonly defaults: { stepsPerSecond: number; brushSize: number; look: Look };
   /** Draw black gaps between cells (Life) or not (Lenia). */
   readonly showGaps: boolean;
   /** true: the grid has a fixed size setting and ignores window resizes. false: the grid follows the window. */

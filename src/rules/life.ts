@@ -18,7 +18,12 @@ export const lifeRule: Rule = {
     'Each step, a live cell with 2 or 3 live neighbours survives, a dead cell ' +
     'with exactly 3 comes alive, and every other cell dies.',
   paintLabel: 'Draw live cells',
-  defaults: { stepsPerSecond: 10, brushSize: 3 },
+  // Default look: plain white on black, as in Stages 1-3.
+  defaults: {
+    stepsPerSecond: 10,
+    brushSize: 3,
+    look: { palette: 'Classic', trailLength: 0, glow: 0, glowSize: 1.5 },
+  },
   showGaps: true,
   fixedGrid: false,
   brush: () => ({ kind: 'solid' }),

@@ -123,7 +123,12 @@ export const leniaRule: Rule = {
     'neighbours: if their average is close to the growth centre it grows, ' +
     'otherwise it fades. Try Lenia settings → Load Orbium.',
   paintLabel: 'Place Orbium creatures (or spray noise: see Brush type)',
-  defaults: { stepsPerSecond: 30, brushSize: 16 },
+  // Default look: the Lenia palette with a soft glow.
+  defaults: {
+    stepsPerSecond: 30,
+    brushSize: 16,
+    look: { palette: 'Lenia', trailLength: 0, glow: 0.6, glowSize: 4 },
+  },
   showGaps: false,
   fixedGrid: true,
   brush: () => (brushSetting.type === 'creature' ? { kind: 'stamp', pattern: ORBIUM } : { kind: 'noise' }),

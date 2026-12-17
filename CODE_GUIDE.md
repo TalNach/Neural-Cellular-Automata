@@ -4,7 +4,7 @@ A plain-language tour of the code: what each file does, how the pieces fit toget
 
 This guide is updated whenever the code changes. `CLAUDE.md` holds the plan and rules; this file explains the code as it exists now. For a lookup of every function see `CODE_REFERENCE.md`; for what changed in each stage see `STAGES.md`.
 
-**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU) Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card) and Stage 4a (the Lenia rule and the rule system).
+**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU), Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card), Stage 4a (the Lenia rule and the rule system) and Stage 4b (the look: colour palettes, fading trails, glow).
 
 ---
 
@@ -17,7 +17,8 @@ index.html ──loads──▶ src/main.ts ──uses──▶ src/gl.ts       
    (page)            (setup + loop)  │
                                      ├──uses──▶ src/rules/*.ts   (one module per rule: Life, Lenia)
                                      │              └──uses──▶ src/shaders/life.frag, lenia.frag
-                                     ├──uses──▶ src/shaders/*    (display, copy, paint, stamp)
+                                     ├──uses──▶ src/shaders/*    (display, copy, paint, stamp, trail, blur)
+                                     ├──uses──▶ src/look.ts      (palettes, trail fade: the "look")
                                      ├──uses──▶ src/input.ts     (mouse: paint, erase, zoom, pan)
                                      ├──uses──▶ src/ui.ts        (lil-gui panel, keys, help card)
                                      └──uses──▶ src/gpuTest.ts   (?test=1: CPU vs GPU check)
@@ -51,6 +52,7 @@ The CPU no longer touches individual cells after the start. That's why tiny cell
 | `src/gl.ts` | Reusable WebGL2 helpers (shaders, textures, framebuffers, passes) | a small utility library |
 | `src/input.ts` | Mouse handling and the zoom/pan maths | an event-handler module |
 | `src/ui.ts` | The lil-gui panel, keyboard shortcuts, help card, Paused badge | a small GUI module (like a Tkinter panel) |
+| `src/look.ts` | The look: palette colours, building their lookup tables, the `Look` settings type, the trail fade maths | a small config + helper module |
 | `src/rules/rule.ts` | The `Rule` interface every rule follows, plus the `Brush` type and `tip()` helper | an abstract base class / `Protocol` |
 | `src/rules/life.ts` | Game of Life as a rule module | a plugin |
 | `src/rules/lenia.ts` | Lenia as a rule module: settings, kernel texture, Orbium data, presets | a plugin |
@@ -60,7 +62,9 @@ The CPU no longer touches individual cells after the start. That's why tiny cell
 | `src/shaders/fullscreen.vert` | Vertex shader: one triangle covering the whole target | — |
 | `src/shaders/life.frag` | The Game of Life rule, run once per cell | the body of `step()` |
 | `src/shaders/lenia.frag` | The Lenia rule, run once per cell | the body of `leniaStep()` |
-| `src/shaders/display.frag` | Turns cells into screen colours (cell size, gaps, zoom/pan, brush preview) | the old `draw()` |
+| `src/shaders/display.frag` | Turns cells into screen colours (palette, trails, glow, cell size, gaps, zoom/pan, brush preview) | the old `draw()` |
+| `src/shaders/trail.frag` | After each step, updates the fading trails (display only) | — |
+| `src/shaders/blur.frag` | Blurs the brightness in one direction, for the glow (display only) | `scipy.ndimage.gaussian_filter1d` |
 | `src/shaders/copy.frag` | Copies one texture into another (resize, readback) | `resizeGrid()` |
 | `src/shaders/paint.frag` | Sets cells along a brush stroke to alive, dead or random noise | — |
 | `src/shaders/stamp.frag` | Places a small pattern (an Orbium) into the grid, rotated | — |
@@ -164,12 +168,32 @@ Each rule is a **module** in `src/rules/` that fills in the `Rule` interface fro
 | `step(gl, from, to)` | one pass of `life.frag` | one pass of `lenia.frag` with the kernel texture and μ, σ, dt |
 | `brush()` | solid | Orbium stamp or random noise (the Brush type setting) |
 | `showGaps` | yes | no |
-| `defaults` | 10 steps/s, brush 3 | 30 steps/s, brush 16 |
+| `defaults` | 10 steps/s, brush 3, Classic look | 30 steps/s, brush 16, Lenia palette + glow 0.6 |
 | `addControls(folder, host)` | Cell size slider | grid width, R, μ, σ, dt, Brush type, Load Orbium |
 
 `main.ts` only ever calls these. So adding the Neural rule (Stage 5) means writing `rules/neural.ts` plus its shader and adding it to the `RULES` list in `main.ts`. Nothing else in the pipeline changes.
 
 A rule's own controls can ask the app for two things through a **`RuleHost`**: `regrid()` (my grid size setting changed; rebuild, keeping the pattern) and `loadCells(make)` (replace all cells, e.g. with a preset).
+
+## 5d. The look: palettes, trails and glow (new in Stage 4b)
+
+All three only change how cells are **drawn**. The rules never see them, so the simulation (and `?test=1`) is unaffected. They're set in the panel's **Look** folder, and each rule has its own default look (`defaults.look`): Life is plain white on black, Lenia uses the Lenia palette with a soft glow.
+
+**Palettes as a lookup texture (LUT).** A palette is a colour gradient from value 0 (the background) to value 1 (fully alive). `look.ts` describes each one by a few colour stops, like `[0.5, '#d23200']`, and `buildPaletteLUT()` blends between them (like `numpy.interp` per colour channel) into 256 colours. These are uploaded as a 256×1 texture: a texture doesn't have to be a picture, it can just be a table the GPU reads very quickly. `display.frag` then reads texel `value × 255` to get the colour. All palettes are made once at startup.
+
+**Trails need memory.** The display shader only sees the grid as it is *now*, so it can't know a cell was alive three steps ago. So there's an extra display-only **trail texture**, the same size as the grid. After every step, `trail.frag` computes
+
+```
+new trail = max(value now, old trail × fade)
+```
+
+so a cell that dies stays lit and fades out over the next steps. `fade` is chosen so the trail is down to 5% after *Trail length* steps (`trailFade()` in `look.ts`: `fade = 0.05 ** (1 / length)`). It's updated per **step**, not per frame, so the trail length is the same at any speed. The trail texture is ping-pong too (`trail` / `trailNext`). It's RGBA8: 8 bits are plenty for something only shown on screen, and any GPU can render into it. Because 8-bit values could round back to the same number forever, the shader also subtracts 1.5/255 each step, so every trail reaches zero.
+
+**Glow is a blur added on top.** Bright cells should bleed light into their surroundings, like a neon sign. We blur the brightness (cells plus trails) and add it over the picture:
+- **Separable blur.** A 2D Gaussian blur can be done as a horizontal 1D blur followed by a vertical one. For a radius of 8 that's 2 × 17 = 34 reads per cell instead of 17 × 17 = 289. `blur.frag` does one direction; `main.ts` runs it twice.
+- **At grid size, not screen size.** The blur runs once per cell, which is much cheaper than per screen pixel (a 24 px Life cell covers 576 screen pixels).
+- **LINEAR filtering.** The blurred texture is much smaller than the screen. Read with NEAREST it would look blocky, so this one texture uses LINEAR filtering: reading between texel centres blends the nearest four, giving a smooth halo. Cell states keep NEAREST, so cells stay sharp.
+- **Mixing it in.** `display.frag` turns the blurred brightness into a glow amount with `1 - exp(-strength × blur × 4)`, which grows quickly and then levels off, and adds it with a **"screen" blend**, `1 - (1 - colour) × (1 - glow)`. That brightens the way overlapping light does and never goes past white. The glow also lights up the gaps between Life cells.
 
 ---
 
@@ -186,6 +210,7 @@ Generic building blocks. Nothing in here knows about Game of Life, so later rule
 | `TextureSpec`, `r8Spec(gl)`, `rgba8Spec(gl)`, `r32fSpec(gl)` | Describe a texture's pixel format. R8 = 1 byte per pixel; RGBA8 = 4 bytes; R32F = one 32-bit float (used for Lenia's kernel). |
 | `floatStateSpec(gl)` | Picks a float format the GPU can render into: RGBA32F, else RGBA16F, else throws a `GLError`. It switches on the needed extension. Uses the internal helper `canRenderTo()`, which tries a 1×1 framebuffer. |
 | `createTexture(...)` | Makes a texture with **NEAREST** filtering (never blends neighbouring cells) and **REPEAT** wrapping. Sets `UNPACK_ALIGNMENT` to 1 because WebGL otherwise expects each uploaded row to be a multiple of 4 bytes. |
+| `setLinearFiltering(gl, texture)` | Switches one texture to **LINEAR** filtering (blend the nearest four texels). Only used for the glow texture; states stay NEAREST. |
 | `StateBuffer`, `createStateBuffer(...)` | A grid's full state: a **list** of textures of the same size plus one framebuffer that writes into all of them. Life uses a list of one; later rules can use several (planned for Stage 9). It checks the framebuffer is usable and throws a clear error if not. |
 | `runPass(gl, program, target, inputs, setUniforms?)` | Runs `program` over every pixel of `target` (a `StateBuffer`, or `null` for the screen). `inputs` maps sampler names to textures, e.g. `{ u_state: current.textures[0] }`. |
 | `readPixelsRGBA(gl, buffer)` | Reads an **RGBA8** buffer back to the CPU as bytes. RGBA/UNSIGNED_BYTE is the only readback format WebGL2 guarantees, so R8 states are copied into RGBA8 first. It's slow, so it's only used in tests. |
@@ -233,13 +258,20 @@ It runs once per **screen** pixel, not per cell. Each pixel:
 1. flips y, because the GPU's `(0, 0)` is the **bottom**-left but our row 0 is the top;
 2. works out its **grid position**: `px / u_cellPx + u_offset`. `u_cellPx` is the on-screen cell size with zoom included, and `u_offset` is the pan (which grid position sits at the top-left corner);
 3. **wraps** that position with `mod(..., size)`, so the grid repeats forever and panning past an edge shows the other side;
-4. paints black if the pixel is within half a gap (`u_gapPx`) of a cell edge (`fract()` gives the position inside the cell, like Python's `x % 1`);
-5. otherwise shows the cell's **value as brightness**: 0 = black, 1 = white, and Lenia's in-between values as greys. For Life that's exactly white or black, as before;
-6. **brush preview:** cells within `u_brushRadius` of `u_brushCentre` are tinted blue, from dark blue (empty) to light blue (full). It uses the same distance test as `paint.frag`. For Lenia's creature brush, the circle shows the stamp's size instead.
+4. checks whether the pixel is within half a gap (`u_gapPx`) of a cell edge (`fract()` gives the position inside the cell, like Python's `x % 1`). Gap pixels get the palette's background colour (black for Classic);
+5. otherwise takes the larger of the cell's value and its **trail** (`u_trail`) and looks up its **colour in the palette** (`u_palette`, read with `texelFetch` at `value × 255`). With the Classic palette that's 0 = black, 1 = white, exactly as before;
+6. **glow** (if `u_glow > 0`): reads the blurred brightness (`u_glowTex`) with `texture()`, which, unlike `texelFetch`, uses the texture's LINEAR filtering and takes 0..1 coordinates (`gridPos / size`). It adds the glow with a screen blend, on cells and gaps alike (see section 5d);
+7. **brush preview:** cells within `u_brushRadius` of `u_brushCentre` are tinted blue, from dark blue (empty) to light blue (full). It uses the same distance test as `paint.frag`. For Lenia's creature brush, the circle shows the stamp's size instead.
 
 **Zoom and pan are only here.** They change which cell each screen pixel shows, never the grid itself. Cells stay sharp at any zoom because each pixel reads exactly one cell with `texelFetch`; nothing gets blended or stretched.
 
-Palettes, trails and glow will be added here later; the simulation won't need to change.
+### `trail.frag`: fading trails
+
+It runs once per cell after every step: `max(value now, old trail × u_fade − 1.5/255)`, clamped at 0. With `u_fade = 0` (Trail length 0) the trail is just a copy of the current values, so nothing extra shows. Only `display.frag` and `blur.frag` read the result.
+
+### `blur.frag`: one direction of the glow blur
+
+It runs once per cell and averages the cells along one line (`u_dir` = (1, 0) for horizontal, (0, 1) for vertical), out to 2 × `u_sigma` cells, weighted by a Gaussian bell curve `exp(-i² / 2σ²)`. Dividing by the total weight means an evenly lit area keeps its brightness. Each cell's brightness is `max(u_a, u_b)`: in the first pass that's the state and the trail; in the second pass both are the first pass's result. It wraps at the edges like the rules.
 
 ### `paint.frag`: the brush
 
@@ -272,14 +304,14 @@ It copies all four channels, so it works for any state format.
 ```ts
 const RULES: Rule[] = [lifeRule, leniaRule];
 let rule: Rule = lifeRule;
-const settings: Settings = { ruleId, paused, stepsPerSecond, brushSize };
+const settings: Settings = { ruleId, paused, stepsPerSecond, brushSize, look };
 const view: View = { zoom: 1, offsetX: 0, offsetY: 0 };
 const stats: Stats = { generation: 0 };
 let brushCell: [number, number] | null = null;
 let needsDraw = true;
 ```
 - `RULES` lists every rule (in dropdown order); `rule` is the one running.
-- `settings` is edited directly by the control panel; the loop reads it every frame. (Objects are passed by reference in TypeScript, as in Python, so `ui.ts` and `main.ts` see the same object.) Rule-specific settings, like Life's cell size or Lenia's μ, live in the rule modules.
+- `settings` is edited directly by the control panel; the loop reads it every frame. (Objects are passed by reference in TypeScript, as in Python, so `ui.ts` and `main.ts` see the same object.) Rule-specific settings, like Life's cell size or Lenia's μ, live in the rule modules. `settings.look` holds the Look folder's palette, trail length, glow strength and glow size.
 - `view` is the zoom and pan, shared with `input.ts`.
 - `stats.generation` counts steps since the last Clear/Randomize/preset; the panel shows it.
 - `brushCell` is where to draw the brush preview, or `null` when the mouse isn't over the canvas.
@@ -289,7 +321,9 @@ The only URL option is `?test=1`.
 
 ### GPU resources
 
-`initGL()` gets the context, compiles the four shared programs (`displayProgram`, `copyProgram`, `paintProgram`, `stampProgram`) and calls every rule's `init()`, so each compiles its own shader. `current` and `next` are the two ping-pong `StateBuffer`s. `patternTextures` caches stamp patterns uploaded as textures.
+`initGL()` gets the context, compiles the six shared programs (`displayProgram`, `copyProgram`, `paintProgram`, `stampProgram`, `trailProgram`, `blurProgram`), uploads one palette lookup texture per palette (`paletteTextures`), and calls every rule's `init()`, so each compiles its own shader. `current` and `next` are the two ping-pong `StateBuffer`s. `patternTextures` caches stamp patterns uploaded as textures.
+
+The display-only buffers, all RGBA8 and the same size as the grid: `trail` / `trailNext` (ping-pong for the trails), `glowTmp` (after the horizontal blur) and `glow` (after both, with LINEAR filtering).
 
 ### Building the grid
 
@@ -299,6 +333,7 @@ The only URL option is `?test=1`.
 | `regrid()` | window resize (Life only), Cell size / Grid width change | new size, **keeping the cells**: copies the old grid in with `copy.frag` (crop/pad) |
 | `loadCells(make)` | Randomize, Clear, presets | same size, every cell replaced by `make(width, height)`; generation back to 0 |
 | `matchNext()` | after any of those | makes `next` the same size and format as `current` |
+| `resetLookBuffers()` | after any of those | recreates the trail and glow buffers at the grid's size, empty, so trails start fresh |
 | `wantedGridSize()` | | the rule's `gridSize()`, capped at the GPU's `MAX_TEXTURE_SIZE` |
 | `resizeCanvas()` | startup, window resize | canvas backing store = window size × `devicePixelRatio` |
 
@@ -306,7 +341,7 @@ The only URL option is `?test=1`.
 
 ### Switching rules
 
-`switchRule(id)` first checks that the GPU can run the new rule (`stateSpec()` throws if, say, float textures aren't supported) and shows the error otherwise. Then it sets the rule, applies its default speed and brush size, resets the view and calls `freshGrid()`. It returns `true`/`false` so the panel can undo the dropdown choice on failure.
+`switchRule(id)` first checks that the GPU can run the new rule (`stateSpec()` throws if, say, float textures aren't supported) and shows the error otherwise. Then it sets the rule, applies its default speed, brush size and look (copied into the existing `settings.look` object with `Object.assign`, because the panel's controls are bound to that object), resets the view and calls `freshGrid()`. It returns `true`/`false` so the panel can undo the dropdown choice on failure.
 
 ### The GPU actions
 
@@ -317,13 +352,16 @@ Each one is a single pass followed by a ping-pong swap:
 rule.step(gl, current, next);
 [current, next] = [next, current];
 ```
-- `paint(from, to, alive)` looks at `rule.brush()`. **Solid or noise:** one pass of `paintProgram` with the stroke ends, the radius, 1 or 0, the noise flag and a random seed. **Stamp** (and not erasing): hands over to `stampAlong()`.
+- After each step, `updateTrails()` runs `trail.frag` (state + old trail → new trail) and swaps `trail` / `trailNext`.
+- `paint(from, to, alive)` looks at `rule.brush()`. **Solid or noise:** one pass of `paintProgram` with the stroke ends, the radius, 1 or 0, the noise flag and a random seed. **Stamp** (and not erasing): hands over to `stampAlong()`. **Erasing** also runs `paintProgram` on the trail texture with value 0; otherwise erased cells would still show their trail until steps make it fade (and not at all while paused).
 - `stampAlong(from, to, pattern)` places a pattern on mouse-down. While dragging, it places another only after the mouse has moved 1.2 pattern-widths from the last one, so creatures don't pile up. Each stamp gets a random rotation.
 - `patternTexture(pattern)` uploads a pattern (a list of rows) as an R32F texture on first use and caches it in a `Map`.
 
 ### `draw()`
 
-It runs `displayProgram` with the screen as the target. It passes, in device pixels:
+If glow is on, it first calls `updateGlow()`: two passes of `blur.frag` (horizontal into `glowTmp`, then vertical into `glow`). The glow is computed at draw time, not per step, so painting while paused glows straight away.
+
+Then it runs `displayProgram` with the screen as the target. Its texture inputs are the state, the trail, the current palette's lookup texture and the glow; `u_glow` is the glow strength (0 = off). It also passes, in device pixels:
 - the on-screen cell size, `rule.cellSize(grid width) × zoom`;
 - the gap: only if the rule shows gaps, 1/12 of a cell (2 px at 24 px), growing with zoom; none under 6 px;
 - the pan offset and the canvas height;
@@ -413,10 +451,13 @@ lil-gui builds a panel from a plain object. `gui.add(settings, 'stepsPerSecond',
 | Game of Life settings | Cell size (rebuilds the grid but keeps the pattern) |
 | Lenia settings | Grid width, Kernel radius, Growth centre (μ), Growth width (σ), Time step (dt), Brush type, Load Orbium |
 | Brush | Size (cells) |
+| Look | Palette `[P]`, Trail length (steps), Glow strength, Glow size (cells). Reset to the rule's own look when you switch rules. |
 | View | Zoom, Reset view `[0]`, Text size |
 | — | Show / hide help `[H]` |
 
-**One folder per rule.** `createUI` makes a folder for every rule and lets the rule fill it (`rule.addControls(folder, ruleHost)`). `applyRule()` shows only the active rule's folder (`folder.show(bool)`), puts that rule's name, description and left-drag text into the help card, and refreshes every control's display (`updateDisplay()`), because switching rules changes the speed and brush size.
+**One folder per rule.** `createUI` makes a folder for every rule and lets the rule fill it (`rule.addControls(folder, ruleHost)`). `applyRule()` shows only the active rule's folder (`folder.show(bool)`), puts that rule's name, description and left-drag text into the help card, and refreshes every control's display (`updateDisplay()`), because switching rules changes the speed, brush size and look.
+
+**The Look controls** call `actions.redraw()` on change, so a new palette or glow shows immediately, even while paused. The `P` key (`buttons.nextPalette`) steps to the next palette in the list and updates the dropdown.
 
 **The Rule dropdown** calls `actions.setRule(id)`. If that fails (the GPU can't run the rule), it puts the dropdown back to the previous rule.
 
@@ -432,11 +473,11 @@ Every control has a **tooltip** (shown when you hover it), set with the small `t
 
 ### Help card
 
-A small HTML card (bottom left) that explains the current rule (its title, description and what left-drag does change with the rule), the mouse and keys, plus one tip. It's created with `innerHTML` (a string of HTML). The × button or `H` hides it, and the choice is remembered in **`localStorage`** (a small key-value store the browser keeps per site, like a tiny persistent dict), so it stays hidden on the next visit.
+A small HTML card (bottom left) that explains the current rule (its title, description and what left-drag does change with the rule), the mouse and keys, plus one tip (which also points to the Look folder). It's created with `innerHTML` (a string of HTML). The × button or `H` hides it, and the choice is remembered in **`localStorage`** (a small key-value store the browser keeps per site, like a tiny persistent dict), so it stays hidden on the next visit.
 
 ### Keyboard shortcuts
 
-One `keydown` listener on the window looks up the key in a dict of handlers: Space, N, R, C, 0, H. It ignores keys while Ctrl/Alt/Cmd is held (browser shortcuts), while you're typing a number into a panel field, and while a dropdown has focus. It also removes focus from any panel button first; otherwise Space would press the focused button as well and pause twice.
+One `keydown` listener on the window looks up the key in a dict of handlers: Space, N, R, C, 0, P, H. It ignores keys while Ctrl/Alt/Cmd is held (browser shortcuts), while you're typing a number into a panel field, and while a dropdown has focus. It also removes focus from any panel button first; otherwise Space would press the focused button as well and pause twice.
 
 ---
 
@@ -569,3 +610,9 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 - **Float texture**: a texture storing real numbers (RGBA32F / RGBA16F) instead of bytes. Writing to one needs `EXT_color_buffer_float`.
 - **Hash (in shaders)**: a function that scrambles numbers into random-looking ones; GPUs have no built-in random generator.
 - **Stamp**: placing a ready-made pattern (like an Orbium) into the grid.
+- **Palette / LUT (lookup table)**: a colour gradient, stored as a 256×1 texture that maps a value 0..1 to a colour.
+- **Trail**: a display-only memory that keeps recently alive cells lit while they fade out.
+- **Glow / bloom**: a blurred copy of the bright parts, added on top so they seem to give off light.
+- **Separable blur**: a 2D blur done as a horizontal 1D blur followed by a vertical one; much cheaper.
+- **LINEAR filtering**: reading a texture between texel centres blends the nearest four texels (smooth), unlike NEAREST (sharp). Only the glow uses it.
+- **Screen blend**: `1 - (1 - a) × (1 - b)`: combines two colours like overlapping light, never past white.

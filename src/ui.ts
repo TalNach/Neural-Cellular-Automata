@@ -8,6 +8,7 @@
 
 import GUI from 'lil-gui';
 import { MAX_ZOOM, MIN_ZOOM, type View } from './input';
+import { PALETTE_NAMES, type Look } from './look';
 import { tip, type Rule, type RuleHost } from './rules/rule';
 
 /** Settings the panel edits directly. main.ts reads them every frame. */
@@ -16,6 +17,7 @@ export interface Settings {
   paused: boolean;
   stepsPerSecond: number;
   brushSize: number; // brush diameter in cells
+  look: Look; // palette, trails, glow (reset to the rule's defaults on a rule switch)
 }
 
 /** Read-only numbers shown in the panel. */
@@ -31,6 +33,7 @@ export interface UIActions {
   clear(): void;
   resetView(): void;
   setZoom(zoom: number): void; // zoom around the centre of the screen
+  redraw(): void; // a look setting changed: draw again (also while paused)
 }
 
 const HELP_HIDDEN_KEY = 'nca.helpHidden'; // remembers if the user closed the help card
@@ -85,10 +88,12 @@ export function createUI(
       <tr><td><kbd>N</kbd></td><td>Step once (while paused)</td></tr>
       <tr><td><kbd>R</kbd> / <kbd>C</kbd></td><td>Randomize / clear</td></tr>
       <tr><td><kbd>0</kbd></td><td>Reset zoom and position</td></tr>
+      <tr><td><kbd>P</kbd></td><td>Next colour palette</td></tr>
       <tr><td><kbd>H</kbd></td><td>Show / hide this help</td></tr>
     </table>
     <p class="help-tip">Tip: pick a rule at the top of the panel. Pause, draw
-    a shape, then press Space to watch it evolve.</p>
+    a shape, then press Space to watch it evolve. Open <b>Look</b> for colours,
+    fading trails and glow.</p>
   `;
   document.body.appendChild(help);
 
@@ -110,6 +115,12 @@ export function createUI(
     clear: () => actions.clear(),
     resetView: () => actions.resetView(),
     help: () => setHelpVisible(Boolean(help.hidden)), // hidden -> show, shown -> hide
+    nextPalette: () => {
+      const i = PALETTE_NAMES.indexOf(settings.look.palette);
+      settings.look.palette = PALETTE_NAMES[(i + 1) % PALETTE_NAMES.length];
+      paletteControl.updateDisplay();
+      actions.redraw();
+    },
   };
 
   // Rule dropdown: {label shown: value stored}.
@@ -163,6 +174,28 @@ export function createUI(
     brush.add(settings, 'brushSize', 1, 60, 1).name('Size (cells)'),
     'Brush diameter in cells, for drawing, spraying and erasing. (Lenia\'s creature brush always ' +
       "places a whole creature.) The blue tint shows what the brush will hit.",
+  );
+
+  // The look: only changes how cells are drawn, never the simulation.
+  // Each rule has its own defaults, restored when you switch rules.
+  const look = gui.addFolder('Look');
+  const redraw = () => actions.redraw();
+  const paletteControl = tip(
+    look.add(settings.look, 'palette', PALETTE_NAMES).name('Palette  [P]').onChange(redraw),
+    'Colours for empty to fully alive cells. The first colour is the background.',
+  );
+  tip(
+    look.add(settings.look, 'trailLength', 0, 60, 1).name('Trail length (steps)').onChange(redraw),
+    'Cells fade out over this many steps after they die, leaving a trail. 0 = no trails. ' +
+      'Trails restart after Clear, Randomize or a grid change.',
+  );
+  tip(
+    look.add(settings.look, 'glow', 0, 2, 0.05).name('Glow strength').onChange(redraw),
+    'A soft light around bright cells. 0 = no glow.',
+  );
+  tip(
+    look.add(settings.look, 'glowSize', 0.5, 10, 0.5).name('Glow size (cells)').onChange(redraw),
+    'How far the glow spreads, in cells. Only matters when Glow strength is above 0.',
   );
 
   const viewFolder = gui.addFolder('View');
@@ -233,6 +266,7 @@ export function createUI(
       c: buttons.clear,
       '0': buttons.resetView,
       h: buttons.help,
+      p: buttons.nextPalette,
     };
     const handler = handlers[e.key.toLowerCase()];
     if (!handler) return;

@@ -205,6 +205,17 @@ export function createTexture(
 }
 
 /**
+ * Switch a texture to LINEAR filtering: reading between pixels blends the
+ * nearest four. Only for display-only textures that should look smooth when
+ * stretched (the glow). Cell states always stay NEAREST.
+ */
+export function setLinearFiltering(gl: WebGL2RenderingContext, texture: WebGLTexture): void {
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+}
+
+/**
  * The full state of the grid at one moment: one or more textures of the same
  * size, plus a framebuffer that lets a shader write into all of them at once.
  *
