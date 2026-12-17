@@ -224,7 +224,58 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ---
 
+## Stage 5: Neural rule and live rule editor
+
+**Commit:** not yet committed.
+
+**Goal:** a third rule in the style of Emergent Garden's neuralpatterns.io. Each step, every cell sums its 3×3 neighbourhood times 9 weights, then applies an activation function typed as GLSL, both edited live.
+
+**Changes:**
+- **Added** `src/shaders/neural.frag`: a **template**: 3×3 weighted sum (wrapping) → `activation(x)` → NaN/infinity become 0 → clamp to 0..1. The weights are an array uniform `u_weights[9]`; the activation body is pasted in at the `//ACTIVATION` line.
+- **Added** `src/rules/neural.ts`:
+  - **7 presets:** Worms, Mitosis, Slime mould, Waves, Stars, Pathways, Game of Life. Each has its own look;
+  - `buildNeuralSource()` uses `#line 1` so errors use the user's own line numbers;
+  - `compile()` keeps the last working program on failure, and `describeCompileError()` makes the driver log readable;
+  - fixed grid width (256–1024, default 512), 60 steps/s, solid brush.
+- **Added** `src/editor.ts`: the editor card (top left):
+  - Preset dropdown;
+  - 3×3 weight boxes (live);
+  - Randomize weights, with a Symmetric option;
+  - a code box between `float activation(float x) {` and `}`. It recompiles 500 ms after typing stops, or with Ctrl+Enter / Apply. Tab inserts spaces;
+  - a status line: green OK or a red error with the line;
+  - Randomize grid;
+  - `E` or × hides it (remembered). It's only shown while Neural is active.
+- **Added** `src/cpuNeural.ts`: `neuralStep()`, the CPU reference (the activation passed as a JS function).
+- **Changed** `src/rules/rule.ts`: optional `Rule.setActive(active)` hook and `RuleHost.setLook(look)`.
+- **Changed** `src/main.ts`: `neuralRule` added to `RULES`; `ruleHost.setLook`.
+- **Changed** `src/ui.ts`: `applyRule()` calls `setActive` on every rule; the Look controls `.listen()` so presets update them.
+- **Changed** `src/gl.ts`: `Program.setFloatArray()` (array uniforms); `GLError` carries the raw compile `log`.
+- **Changed** `src/style.css`: editor card styles.
+- **Extended** `src/gpuTest.ts`: `testNeural`.
+
+**Choices made along the way (agreed before coding):**
+- You type only the function **body**; the header and closing brace are fixed.
+- Values are **clamped to 0..1** after the activation, and NaN/infinity become 0.
+- Recompile **automatically after 0.5 s** of no typing, plus Ctrl+Enter.
+- Presets restart the grid from random values: 0..1 noise, or 0/1 cells for Game of Life.
+- GLSL's `pow(x, y)` is undefined for negative `x`, so the presets write squares as `x * x`, and the editor hint says so.
+
+**Checked:**
+- `npm run build` is clean.
+- `?test=1`: Life PASS, Lenia PASS, **Neural PASS**:
+  - the Game of Life preset matches the real Game of Life exactly for 50 steps;
+  - Worms matches the CPU within 0.002 for 10 steps.
+- In headless Chrome:
+  - all 7 presets produce their pattern: worms, dividing blobs, expanding wave rings, slime strands, twinkling stars, maze-like pathways, and Life;
+  - each preset applies its palette and glow;
+  - compile errors show the right line in the user's code (`Line 2: 'foo' : undeclared identifier`), including a missing semicolon and `float y = 1;` (int to float), and the old shader keeps running;
+  - Apply recompiles; Randomize weights gives symmetric weights;
+  - `E` hides and shows the card; it hides on switching to Lenia and comes back on Neural;
+  - no preset code needs sideways scrolling in the code box.
+
+---
+
 ## Coming next
 
-- **Stage 5:** the live rule editor: a "Neural" rule (3×3 filter + activation function typed as GLSL), recompiled on change.
+- **Stage 7:** presets and sharing: save named presets, encode all settings in the URL so a link reproduces them, and a screenshot button. (Neural rules in a URL will be especially fun to share.)
 - **Stage 6 (on hold):** wallpaper mode, to be built into the project rather than through Lively. The options will be discussed when we get there.

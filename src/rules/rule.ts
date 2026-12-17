@@ -26,6 +26,8 @@ export interface RuleHost {
   regrid(): void;
   /** Replace every cell with data made by `make` (e.g. a preset). Resets the generation count. */
   loadCells(make: (width: number, height: number) => ArrayBufferView): void;
+  /** Change the look (palette, trails, glow), e.g. when a preset comes with its own colours. */
+  setLook(look: Look): void;
 }
 
 export interface Rule {
@@ -58,6 +60,12 @@ export interface Rule {
   step(gl: WebGL2RenderingContext, from: StateBuffer, to: StateBuffer): void;
   /** Add this rule's own controls (sliders, presets) to its panel folder. */
   addControls(folder: GUI, host: RuleHost): void;
+  /**
+   * Optional: called with true when this rule becomes the active one and
+   * false when another rule takes over. For UI outside the panel folder
+   * (the Neural rule's editor card).
+   */
+  setActive?(active: boolean): void;
 }
 
 /** Add a hover tooltip to a panel control (shared by ui.ts and the rules). */

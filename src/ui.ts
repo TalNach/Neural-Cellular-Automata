@@ -178,23 +178,25 @@ export function createUI(
 
   // The look: only changes how cells are drawn, never the simulation.
   // Each rule has its own defaults, restored when you switch rules.
+  // .listen() keeps the controls in sync when something else changes the
+  // look (a rule switch, a Neural preset).
   const look = gui.addFolder('Look');
   const redraw = () => actions.redraw();
   const paletteControl = tip(
-    look.add(settings.look, 'palette', PALETTE_NAMES).name('Palette  [P]').onChange(redraw),
+    look.add(settings.look, 'palette', PALETTE_NAMES).name('Palette  [P]').onChange(redraw).listen(),
     'Colours for empty to fully alive cells. The first colour is the background.',
   );
   tip(
-    look.add(settings.look, 'trailLength', 0, 60, 1).name('Trail length (steps)').onChange(redraw),
+    look.add(settings.look, 'trailLength', 0, 60, 1).name('Trail length (steps)').onChange(redraw).listen(),
     'Cells fade out over this many steps after they die, leaving a trail. 0 = no trails. ' +
       'Trails restart after Clear, Randomize or a grid change.',
   );
   tip(
-    look.add(settings.look, 'glow', 0, 2, 0.05).name('Glow strength').onChange(redraw),
+    look.add(settings.look, 'glow', 0, 2, 0.05).name('Glow strength').onChange(redraw).listen(),
     'A soft light around bright cells. 0 = no glow.',
   );
   tip(
-    look.add(settings.look, 'glowSize', 0.5, 10, 0.5).name('Glow size (cells)').onChange(redraw),
+    look.add(settings.look, 'glowSize', 0.5, 10, 0.5).name('Glow size (cells)').onChange(redraw).listen(),
     'How far the glow spreads, in cells. Only matters when Glow strength is above 0.',
   );
 
@@ -232,6 +234,7 @@ export function createUI(
   function applyRule(): void {
     const active = rules.find((r) => r.id === settings.ruleId)!;
     ruleFolders.forEach((folder, id) => folder.show(id === active.id));
+    rules.forEach((r) => r.setActive?.(r.id === active.id)); // e.g. show/hide the Neural editor
     help.querySelector('.help-title')!.textContent = active.name;
     help.querySelector('.help-rule')!.textContent = active.helpText;
     help.querySelector('.help-paint')!.textContent = active.paintLabel;

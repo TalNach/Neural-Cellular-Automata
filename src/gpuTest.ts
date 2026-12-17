@@ -1,12 +1,15 @@
 // CPU-vs-GPU check for the rules (dev only, opened with ?test=1).
 //
 // Runs the same seeded random grid through the CPU reference (cpuLife.ts,
-// cpuLenia.ts) and the GPU shader (life.frag, lenia.frag), compares them
+// cpuLenia.ts, cpuNeural.ts) and the GPU shader (life.frag, lenia.frag,
+// neural.frag), compares them
 // after every step, and reports the first difference. Uses its own hidden
 // canvas and WebGL context, so it doesn't touch the running simulation.
 
 import { buildKernel, leniaStep, type LeniaParams } from './cpuLenia';
 import { createGrid, randomize, step } from './cpuLife';
+import { neuralStep } from './cpuNeural';
+import { NEURAL_PRESETS, buildNeuralSource } from './rules/neural';
 import {
   GLError,
   Program,
@@ -191,12 +194,89 @@ function testLenia(gl: WebGL2RenderingContext, copy: Program, width = 48, height
   }
 }
 
+/**
+ * Neural: two presets, run through neural.frag (with the preset's GLSL
+ * activation) and through cpuNeural.ts (with the same formula in JS).
+ *  - "Game of Life" from a 0/1 grid: sums are whole numbers, so it must
+ *    match the real Game of Life (cpuLife.ts) exactly. This checks the
+ *    convolution, the weight order and the wrapping.
+ *  - "Worms" from random values: must match within 0.006 (8-bit readback).
+ */
+function testNeural(gl: WebGL2RenderingContext, copy: Program, width = 48, height = 40, seed = 4242): TestResult {
+  let spec;
+  try {
+    spec = floatStateSpec(gl);
+  } catch (e) {
+    return { pass: false, message: `Neural FAIL: ${e instanceof Error ? e.message : String(e)}` };
+  }
+  const cases = [
+    { preset: 'Game of Life', steps: 50, tolerance: 0, binary: true, js: (x: number) => (x === 3 || x === 11 || x === 12 ? 1 : 0) },
+    { preset: 'Worms', steps: 10, tolerance: 0.006, binary: false, js: (x: number) => 1 - 1 / Math.pow(2, 0.6 * x * x) },
+  ];
+  const lines: string[] = [];
+  for (const c of cases) {
+    const preset = NEURAL_PRESETS.find((p) => p.name === c.preset)!;
+    const program = new Program(gl, vertexSource, buildNeuralSource(preset.activation), `neural.frag (${c.preset})`);
+    const random = seededRandom(seed);
+    let cpu = new Float32Array(width * height);
+    let cpuNext = new Float32Array(width * height);
+    for (let i = 0; i < cpu.length; i++) cpu[i] = c.binary ? (random() < 0.3 ? 1 : 0) : random();
+    // For Game of Life, also run the real reference alongside.
+    let life = createGrid(width, height);
+    let lifeNext = createGrid(width, height);
+    cpu.forEach((v, i) => (life.cells[i] = v));
+
+    const upload = new Float32Array(width * height * 4);
+    cpu.forEach((v, i) => (upload[i * 4] = v));
+    let gpu = createStateBuffer(gl, width, height, [spec], [upload]);
+    let gpuNext = createStateBuffer(gl, width, height, [spec]);
+    const readback = createStateBuffer(gl, width, height, [rgba8Spec(gl)]);
+    let maxError = 0;
+    let failure: string | null = null;
+    try {
+      for (let s = 1; s <= c.steps && !failure; s++) {
+        neuralStep(cpu, cpuNext, width, height, preset.weights, c.js);
+        [cpu, cpuNext] = [cpuNext, cpu];
+        runPass(gl, program, gpuNext, { u_state: gpu.textures[0] }, () => {
+          program.setFloatArray('u_weights', preset.weights);
+        });
+        [gpu, gpuNext] = [gpuNext, gpu];
+        if (c.binary) {
+          step(life, lifeNext);
+          [life, lifeNext] = [lifeNext, life];
+        }
+        const values = readValues(gl, copy, gpu, readback);
+        for (let i = 0; i < values.length && !failure; i++) {
+          const error = Math.abs(values[i] - cpu[i]);
+          maxError = Math.max(maxError, error);
+          const [x, y] = [i % width, Math.floor(i / width)];
+          if (error > c.tolerance + 1e-6) {
+            failure = `Neural FAIL (${c.preset}) at step ${s}, cell (${x}, ${y}): CPU ${cpu[i].toFixed(4)}, GPU ${values[i].toFixed(4)}.`;
+          } else if (c.binary && cpu[i] !== life.cells[i]) {
+            failure = `Neural FAIL (${c.preset}) at step ${s}, cell (${x}, ${y}): differs from the real Game of Life.`;
+          }
+        }
+      }
+    } finally {
+      [gpu, gpuNext, readback].forEach((b) => deleteStateBuffer(gl, b));
+      program.delete();
+    }
+    if (failure) return { pass: false, message: failure };
+    lines.push(
+      c.binary
+        ? `${c.preset}: matches the real Game of Life exactly for ${c.steps} steps`
+        : `${c.preset}: CPU and GPU match for ${c.steps} steps (largest difference ${maxError.toFixed(4)})`,
+    );
+  }
+  return { pass: true, message: `Neural PASS on a ${width}x${height} grid: ${lines.join('; ')}.` };
+}
+
 /** Run every rule's check. Passes only if all pass. */
 export function runGpuTest(): TestResult {
   const gl = getWebGL2(document.createElement('canvas'));
   const copy = new Program(gl, vertexSource, copySource, 'copy.frag');
   try {
-    const results = [testLife(gl, copy), testLenia(gl, copy)];
+    const results = [testLife(gl, copy), testLenia(gl, copy), testNeural(gl, copy)];
     return {
       pass: results.every((r) => r.pass),
       message: results.map((r) => r.message).join('\n'),

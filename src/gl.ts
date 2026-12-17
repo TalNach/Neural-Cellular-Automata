@@ -5,8 +5,18 @@
 // Nothing in here knows about a specific rule (Life, Lenia, ...). Rules are
 // just shader programs that read some textures and write others.
 
-/** An error we want to show to the user as-is (compile errors, missing WebGL2, ...). */
-export class GLError extends Error {}
+/**
+ * An error we want to show to the user as-is (compile errors, missing WebGL2, ...).
+ * For shader compile errors, `log` is the driver's raw error log, so callers
+ * (the Neural rule editor) can format it their own way.
+ */
+export class GLError extends Error {
+  readonly log?: string;
+  constructor(message: string, log?: string) {
+    super(message);
+    this.log = log;
+  }
+}
 
 export function getWebGL2(canvas: HTMLCanvasElement): WebGL2RenderingContext {
   const gl = canvas.getContext('webgl2', {
@@ -56,7 +66,7 @@ function compileShader(
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS) && !gl.isContextLost()) {
     const log = gl.getShaderInfoLog(shader) ?? '(no log)';
     gl.deleteShader(shader);
-    throw new GLError(formatCompileError(name, log, source));
+    throw new GLError(formatCompileError(name, log, source), log);
   }
   return shader;
 }
@@ -111,6 +121,10 @@ export class Program {
   }
   setVec2(name: string, x: number, y: number): void {
     this.gl.uniform2f(this.loc(name), x, y);
+  }
+  /** A `uniform float name[n]` array, e.g. the Neural rule's 9 filter weights. */
+  setFloatArray(name: string, values: number[]): void {
+    this.gl.uniform1fv(this.loc(name), values);
   }
 
   delete(): void {

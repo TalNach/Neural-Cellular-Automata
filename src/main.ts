@@ -17,6 +17,7 @@ import { setupInput, wrapView, zoomAt, type View } from './input';
 import { PALETTE_NAMES, buildPaletteLUT, trailFade } from './look';
 import { leniaRule } from './rules/lenia';
 import { lifeRule } from './rules/life';
+import { neuralRule } from './rules/neural';
 import type { Rule, RuleHost } from './rules/rule';
 import { createUI, type Settings, type Stats } from './ui';
 import vertexSource from './shaders/fullscreen.vert?raw';
@@ -32,7 +33,7 @@ import blurSource from './shaders/blur.frag?raw';
 // shaders; this file doesn't know what any rule does, only how to call it.
 
 /** All rules, in the order the Rule dropdown shows them. */
-const RULES: Rule[] = [lifeRule, leniaRule];
+const RULES: Rule[] = [lifeRule, leniaRule, neuralRule];
 
 const params = new URLSearchParams(window.location.search);
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -447,6 +448,10 @@ setupInput(canvas, view, {
 const ruleHost: RuleHost = {
   regrid: () => safely(regrid),
   loadCells: (make) => safely(() => loadCells(make)),
+  setLook: (look) => {
+    Object.assign(settings.look, look); // the Look controls follow (they .listen())
+    needsDraw = true;
+  },
 };
 
 createUI(settings, view, stats, RULES, ruleHost, {

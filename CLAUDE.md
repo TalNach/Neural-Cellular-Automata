@@ -69,11 +69,13 @@ src/
   wallpaper.ts     // ?wallpaper=1 mode
   cpuLife.ts       // CPU reference Game of Life, used to test the GPU version
   cpuLenia.ts      // CPU reference Lenia (also builds the kernel the GPU uses)
-  gpuTest.ts       // ?test=1 CPU-vs-GPU check (Life exact, Lenia within 0.006)
+  cpuNeural.ts     // CPU reference Neural step (activation as a JS function)
+  gpuTest.ts       // ?test=1 CPU-vs-GPU check (Life exact, Lenia within 0.006, Neural: Life preset exact + Worms)
   rules/
     rule.ts        // Rule interface (state format, grid sizing, step, cells, brush, controls)
     life.ts        // Game of Life rule module
     lenia.ts       // Lenia rule module (params, kernel texture, Orbium)
+    neural.ts      // Neural rule module (presets, activation code injection, compile with fallback)
   shaders/
     fullscreen.vert // full-screen triangle used by every pass
     copy.frag      // texture copy: resize (crop/pad) and RGBA8 readback
@@ -115,6 +117,8 @@ These are settled. Don't change them without asking.
 - **Trails** live in a display-only RGBA8 texture at grid size, updated once per simulation step (not per frame) with `max(value, trail × fade − 1.5/255)`. Erasing also clears trails under the brush; replacing the grid resets them.
 - **Glow** is a separable Gaussian blur at grid size, computed at draw time. The glow texture is the one exception to NEAREST: it uses **LINEAR** filtering so the halo is smooth. State textures stay NEAREST.
 - **Palettes** are 256×1 RGBA8 lookup textures read with `texelFetch`. Gaps use the palette's background colour.
+- **Neural rule:** 9 weights as an array uniform (live, no recompile); the user types only the activation **body**, injected at `//ACTIVATION` in `neural.frag` after `#line 1` (so errors use the user's line numbers). Output: NaN/infinity → 0, then clamp to 0..1. Recompile 500 ms after typing stops, or Ctrl+Enter; a failed compile keeps the last working program. Fixed grid, default width 512. Presets carry their own look and restart the grid.
+- **Rules may have UI outside the panel** (the Neural editor card) via the optional `Rule.setActive(active)` hook; presets may change the look via `RuleHost.setLook`.
 - **Lenia uses Bert Chan's original formulas:** kernel core `exp(4 - 1/(r(1-r)))`, growth `2·exp(-(u-μ)²/(2σ²)) - 1`, update `clamp(A + dt·G, 0, 1)`.
 
 ## Testing
@@ -142,7 +146,7 @@ Optional later:
 
 ## Current status
 
-**Current stage:** 4b done (palettes, trails, glow). Next: Stage 5 (live rule editor / Neural rule).
+**Current stage:** 5 done (Neural rule + live editor). Next: Stage 7 (presets and sharing); Stage 6 (wallpaper) is on hold.
 
 - Stage 0: Vite 8 + TypeScript 7 project, `base: './'`, GitHub Pages workflow (`.github/workflows/deploy.yml`). Pages deploy is live at `https://talnach.github.io/Neural-Cellular-Automata/` (repo made public; Pages needs that on a free account).
 - **Wallpaper on hold (Stage 6):** the user wants a built-in wallpaper feature rather than relying on Lively, and has put it aside for now. The Lively smoke test is dropped. When resumed, discuss options first (e.g. our own small desktop wrapper app that places the page behind the desktop icons); this would change the Non-goals/Tech stack, so ask before doing it.
@@ -151,3 +155,4 @@ Optional later:
 - Stage 3: `src/input.ts` (left-drag paint, right-drag erase, wheel zoom toward cursor 1–32×, middle-drag pan with wrap; `screenToGrid` uses the same maths as `display.frag`), `src/ui.ts` (lil-gui panel with folders Simulation / Grid / Brush / View, tooltips on every control, shortcuts Space/N/R/C/0/H, help card remembered in localStorage, Paused badge, UI scaled by screen size via `--ui-scale` plus a saved Text size slider), `paint.frag` (stroke = segment between mouse positions, wraps). `display.frag` does zoom/pan/wrap and a blue brush preview; the gap is 1/12 of the on-screen cell (grows with zoom, none under 6 px). The temporary `?cell=` / `?speed=` options are gone. Checked in headless Chrome with simulated mouse/keys: paint, erase, zoom, pan, reset, step, pause badge all work; `?test=1` still passes.
 - Stage 4a: rule modules in `src/rules/` (`Rule` interface; `main.ts` is rule-agnostic; Rule dropdown + one panel folder per rule). Lenia: `lenia.frag` + `cpuLenia.ts` (exponential kernel core, Gaussian growth, Chan's formulas), RGBA32F state via `floatStateSpec` (16F fallback), kernel as R32F texture, sliders R/μ/σ/dt, Grid width 128–512 (default 256), Load Orbium preset. Lenia brush defaults to stamping Orbiums (`stamp.frag`), noise brush optional. `?test=1` passes for both rules; Orbium verified to glide in headless Chrome.
 - Stage 4b: `src/look.ts` (6 palettes: Classic, Fire, Ocean, Viridis, Neon, Lenia; LUT builder; trail fade), `trail.frag`, `blur.frag`, palette/trail/glow in `display.frag`, `setLinearFiltering` in `gl.ts`. Panel **Look** folder (Palette [P], Trail length, Glow strength, Glow size) with per-rule defaults. Verified with headless Chrome screenshots; `?test=1` still passes.
+- Stage 5: Neural rule (`rules/neural.ts`, `neural.frag` template, `cpuNeural.ts`) and the editor card (`editor.ts`, key E): 3×3 weights (live), activation body (auto-recompile, errors with user line numbers, last working shader keeps running), Randomize weights (symmetric option), 7 presets inspired by neuralpatterns.io (Worms, Mitosis, Slime mould, Waves, Stars, Pathways, Game of Life) each with its own look. `?test=1` adds Neural (Life preset matches cpuLife exactly; Worms within 0.006).

@@ -4,19 +4,20 @@ A plain-language tour of the code: what each file does, how the pieces fit toget
 
 This guide is updated whenever the code changes. `CLAUDE.md` holds the plan and rules; this file explains the code as it exists now. For a lookup of every function see `CODE_REFERENCE.md`; for what changed in each stage see `STAGES.md`.
 
-**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU), Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card), Stage 4a (the Lenia rule and the rule system) and Stage 4b (the look: colour palettes, fading trails, glow).
+**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU), Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card), Stage 4a (the Lenia rule and the rule system), Stage 4b (the look: colour palettes, fading trails, glow) and Stage 5 (the Neural rule and its live rule editor).
 
 ---
 
 ## 1. The big picture
 
-The app runs cellular automata on the **GPU** (the graphics card) using WebGL2. Right now there are two **rules** to choose from: Conway's **Game of Life** (cells on or off) and **Lenia** (smooth values, lifelike gliding creatures). You can draw and erase with the mouse, zoom and pan, and control everything from a panel. Each rule has a CPU version (`cpuLife.ts`, `cpuLenia.ts`) that serves as a **reference** the GPU version is tested against.
+The app runs cellular automata on the **GPU** (the graphics card) using WebGL2. Right now there are three **rules** to choose from: Conway's **Game of Life** (cells on or off), **Lenia** (smooth values, lifelike gliding creatures) and **Neural** (a 3×3 filter plus an activation function you write yourself, edited live). You can draw and erase with the mouse, zoom and pan, and control everything from a panel. Each rule has a CPU version (`cpuLife.ts`, `cpuLenia.ts`, `cpuNeural.ts`) that serves as a **reference** the GPU version is tested against.
 
 ```
 index.html ──loads──▶ src/main.ts ──uses──▶ src/gl.ts           (WebGL2 helpers)
    (page)            (setup + loop)  │
-                                     ├──uses──▶ src/rules/*.ts   (one module per rule: Life, Lenia)
-                                     │              └──uses──▶ src/shaders/life.frag, lenia.frag
+                                     ├──uses──▶ src/rules/*.ts   (one module per rule: Life, Lenia, Neural)
+                                     │              ├──uses──▶ src/shaders/life.frag, lenia.frag, neural.frag
+                                     │              └──uses──▶ src/editor.ts (Neural's rule editor card)
                                      ├──uses──▶ src/shaders/*    (display, copy, paint, stamp, trail, blur)
                                      ├──uses──▶ src/look.ts      (palettes, trail fade: the "look")
                                      ├──uses──▶ src/input.ts     (mouse: paint, erase, zoom, pan)
@@ -47,7 +48,7 @@ The CPU no longer touches individual cells after the start. That's why tiny cell
 | `tsconfig.json` | TypeScript compiler settings (strictness, target JS version) | mypy config |
 | `vite.config.ts` | Settings for Vite, the dev server and bundler | — |
 | `index.html` | The page itself: a canvas and a script tag | — |
-| `src/style.css` | Page styling: black background, full-window canvas, help card, Paused badge, error and test boxes | — |
+| `src/style.css` | Page styling: black background, full-window canvas, help card, Paused badge, Neural editor card, error and test boxes | — |
 | `src/main.ts` | Entry point: app state, GPU setup, grid building, rule switching, paint/stamp, render loop, context loss | `if __name__ == '__main__':` |
 | `src/gl.ts` | Reusable WebGL2 helpers (shaders, textures, framebuffers, passes) | a small utility library |
 | `src/input.ts` | Mouse handling and the zoom/pan maths | an event-handler module |
@@ -56,12 +57,16 @@ The CPU no longer touches individual cells after the start. That's why tiny cell
 | `src/rules/rule.ts` | The `Rule` interface every rule follows, plus the `Brush` type and `tip()` helper | an abstract base class / `Protocol` |
 | `src/rules/life.ts` | Game of Life as a rule module | a plugin |
 | `src/rules/lenia.ts` | Lenia as a rule module: settings, kernel texture, Orbium data, presets | a plugin |
+| `src/rules/neural.ts` | The Neural rule: presets, putting the user's code into the shader, compiling with fallback | a plugin |
+| `src/editor.ts` | The Neural rule editor card: weight boxes, code box, presets, error display | a small GUI module |
+| `src/cpuNeural.ts` | Pure Neural step on the CPU (activation passed as a JS function), the reference | a plain module with pure functions |
 | `src/cpuLife.ts` | Pure Game of Life logic on the CPU, the reference | a plain module with pure functions |
 | `src/cpuLenia.ts` | Pure Lenia logic on the CPU (kernel, growth, step), the reference | a plain module with pure functions |
 | `src/gpuTest.ts` | The CPU-vs-GPU check, run with `?test=1` | a test file |
 | `src/shaders/fullscreen.vert` | Vertex shader: one triangle covering the whole target | — |
 | `src/shaders/life.frag` | The Game of Life rule, run once per cell | the body of `step()` |
 | `src/shaders/lenia.frag` | The Lenia rule, run once per cell | the body of `leniaStep()` |
+| `src/shaders/neural.frag` | The Neural rule **template**: 3×3 filter, then the user's activation (pasted in at `//ACTIVATION`) | the body of `neuralStep()` |
 | `src/shaders/display.frag` | Turns cells into screen colours (palette, trails, glow, cell size, gaps, zoom/pan, brush preview) | the old `draw()` |
 | `src/shaders/trail.frag` | After each step, updates the fading trails (display only) | — |
 | `src/shaders/blur.frag` | Blurs the brightness in one direction, for the glow (display only) | `scipy.ndimage.gaussian_filter1d` |
@@ -108,6 +113,7 @@ On every push to `main`, GitHub starts a fresh Linux machine. It installs Node, 
 - `[hidden] { display: none !important; }` makes the HTML `hidden` attribute always win, which is how `ui.ts` shows and hides the help card and badge;
 - **UI scale:** every size of the panel, help card and badge is multiplied by a CSS variable `--ui-scale` (`calc(13px * var(--ui-scale))`). `ui.ts` sets it. lil-gui reads its own sizes from CSS variables (`--font-size`, `--widget-height`, `--width`, ...); the `body .lil-gui` rule sets bigger ones, and because it is more specific than lil-gui's own `.lil-gui` rule, ours wins;
 - styles the **help card** (bottom left) and the **Paused badge** (top centre) in the same dark look as the lil-gui panel;
+- styles the **Neural editor card** (`.editor-card`, top left, Stage 5): the same dark look, scrolls if it's taller than the window, the 3×3 weight boxes laid out with a CSS grid (`grid-template-columns: repeat(3, 1fr)`, three equal columns), a monospace code box, and a status line that turns green (`.ok`) or red (`.error`);
 - defines `.error-box`, the red message box at the top for errors, so a failure shows a message on the page instead of a silent black screen;
 - defines `.test-box` (green `.pass` / red `.fail`), the box that shows the `?test=1` result.
 
@@ -158,22 +164,23 @@ With the right μ and σ, blobs hold their shape and move: **Orbium** is the cla
 
 Each rule is a **module** in `src/rules/` that fills in the `Rule` interface from `rules/rule.ts`. An `interface` in TypeScript is like a Python `Protocol`: a list of what an object must provide.
 
-| Part of `Rule` | Life | Lenia |
-|---|---|---|
-| `stateSpec()` (texture format) | R8, one byte | RGBA32F (or 16F) |
-| `gridSize()` | follows the window: `floor(window / cellSize)` | fixed width setting; height matches the window's shape |
-| `fixedGrid` | `false` (regrids on window resize) | `true` (ignores resizes; the display stretches it) |
-| `cellSize(gridWidth)` | the Cell size slider | `window width / grid width` |
-| `makeCells(w, h, random)` | 30% random alive, or empty | a few random patches, or empty |
-| `step(gl, from, to)` | one pass of `life.frag` | one pass of `lenia.frag` with the kernel texture and μ, σ, dt |
-| `brush()` | solid | Orbium stamp or random noise (the Brush type setting) |
-| `showGaps` | yes | no |
-| `defaults` | 10 steps/s, brush 3, Classic look | 30 steps/s, brush 16, Lenia palette + glow 0.6 |
-| `addControls(folder, host)` | Cell size slider | grid width, R, μ, σ, dt, Brush type, Load Orbium |
+| Part of `Rule` | Life | Lenia | Neural |
+|---|---|---|---|
+| `stateSpec()` (texture format) | R8, one byte | RGBA32F (or 16F) | RGBA32F (or 16F) |
+| `gridSize()` | follows the window: `floor(window / cellSize)` | fixed width setting; height matches the window's shape | same as Lenia (default 512 wide) |
+| `fixedGrid` | `false` (regrids on window resize) | `true` (ignores resizes; the display stretches it) | `true` |
+| `cellSize(gridWidth)` | the Cell size slider | `window width / grid width` | `window width / grid width` |
+| `makeCells(w, h, random)` | 30% random alive, or empty | a few random patches, or empty | random values 0..1 (0/1 for the Game of Life preset), or empty |
+| `step(gl, from, to)` | one pass of `life.frag` | one pass of `lenia.frag` with the kernel texture and μ, σ, dt | one pass of the compiled `neural.frag` with the 9 weights |
+| `brush()` | solid | Orbium stamp or random noise (the Brush type setting) | solid |
+| `showGaps` | yes | no | no |
+| `defaults` | 10 steps/s, brush 3, Classic look | 30 steps/s, brush 16, Lenia palette + glow 0.6 | 60 steps/s, brush 6, the look of the preset loaded last (a getter) |
+| `addControls(folder, host)` | Cell size slider | grid width, R, μ, σ, dt, Brush type, Load Orbium | grid width, Show/hide editor; also creates the editor card |
+| `setActive(active)` (optional) | — | — | shows or hides the editor card |
 
-`main.ts` only ever calls these. So adding the Neural rule (Stage 5) means writing `rules/neural.ts` plus its shader and adding it to the `RULES` list in `main.ts`. Nothing else in the pipeline changes.
+`main.ts` only ever calls these. Adding the Neural rule (Stage 5) worked exactly that way: `rules/neural.ts` plus its shader, and one entry in the `RULES` list in `main.ts`. The only interface additions were the optional `setActive` hook and the host's `setLook`.
 
-A rule's own controls can ask the app for two things through a **`RuleHost`**: `regrid()` (my grid size setting changed; rebuild, keeping the pattern) and `loadCells(make)` (replace all cells, e.g. with a preset).
+A rule's own controls can ask the app for three things through a **`RuleHost`**: `regrid()` (my grid size setting changed; rebuild, keeping the pattern), `loadCells(make)` (replace all cells, e.g. with a preset) and `setLook(look)` (change palette, trails and glow; used by Neural presets).
 
 ## 5d. The look: palettes, trails and glow (new in Stage 4b)
 
@@ -195,6 +202,31 @@ so a cell that dies stays lit and fades out over the next steps. `fade` is chose
 - **LINEAR filtering.** The blurred texture is much smaller than the screen. Read with NEAREST it would look blocky, so this one texture uses LINEAR filtering: reading between texel centres blends the nearest four, giving a smooth halo. Cell states keep NEAREST, so cells stay sharp.
 - **Mixing it in.** `display.frag` turns the blurred brightness into a glow amount with `1 - exp(-strength × blur × 4)`, which grows quickly and then levels off, and adds it with a **"screen" blend**, `1 - (1 - colour) × (1 - glow)`. That brightens the way overlapping light does and never goes past white. The glow also lights up the gaps between Life cells.
 
+## 5e. The Neural rule and the live editor (new in Stage 5)
+
+In the style of Emergent Garden's **neuralpatterns.io**. Each step, every cell does two things:
+
+1. **Filter (a 3×3 convolution):** multiply the cell and its 8 neighbours by 9 **weights** and add them up into one number, `x`. It's the same idea as Lenia's kernel, but tiny, and the weights can be negative. In a neural network this would be one layer's weighted sum.
+2. **Activation:** a function turns `x` into the cell's new value, for example `return abs(x);`. The result is kept between 0 and 1. NaN ("not a number", from e.g. `sqrt(-1.0)`) and infinity become 0, so a bad formula can't black out the screen for good.
+
+Small changes to either give completely different worlds: worms, expanding waves, dividing cells, slime, twinkling stars. That's the fun of it, so both are editable live in the **rule editor** card (press `E`).
+
+**Weights are uniforms.** The 9 weights go to the shader as an **array uniform** (`uniform float u_weights[9]`), set before every step. Editing a weight box takes effect on the very next step, with no recompile.
+
+**The activation is code, so it's compiled.** You can't pass a *function* to a shader as a uniform; it has to be part of the shader's source. So `neural.frag` is a **template** with a `//ACTIVATION` placeholder line. `buildNeuralSource(code)` (in `rules/neural.ts`) swaps your code in, like Python's `template.replace('//ACTIVATION', code)`, and the result is compiled as a brand-new program. If that works, it replaces the running program. **If it fails, the old program keeps running** and the editor shows the error.
+
+**Error line numbers in your code.** Compile errors normally give line numbers in the *whole* shader (e.g. line 27). The template therefore puts `#line 1` right before your code. That's a GLSL directive meaning "call the next line line 1", so an error on the second line of *your* code is reported as line 2. A second `#line` after your code switches back to the template's own numbering. `describeCompileError()` turns the driver's log (`ERROR: 0:2: 'foo' : undeclared identifier`) into `Line 2: 'foo' : undeclared identifier` plus that line of your code.
+
+**When it recompiles:** half a second after you stop typing (a **debounce**: every keystroke restarts a 500 ms timer, and only the last one fires), or right away with Ctrl+Enter or the Apply button.
+
+**GLSL gotchas the editor warns about:**
+- `pow(x, 2.0)` is *undefined* for negative `x` in GLSL; write `x * x`;
+- numbers need a decimal point: `1.0`, not `1` (GLSL won't mix int and float).
+
+**Presets** set the weights, the activation code and a matching look (palette and glow), then restart the grid from random values. "Game of Life" is a neat one: centre weight 9, the others 1, so `x` = neighbours + 9 if alive, and the activation says alive if `x` is 3 (birth), 11 or 12 (survival). The test uses it to prove the Neural shader is right (see section 12).
+
+**Risk:** an endless loop in your code (e.g. `while (true) {}`) can freeze the GPU. The browser then resets the WebGL context, and the app rebuilds everything (see Context loss), with a fresh random grid. Since `workingCode` only changes on a successful compile, the rebuild uses the last code that compiled.
+
 ---
 
 ## 6. `src/gl.ts`: WebGL2 helpers
@@ -203,10 +235,10 @@ Generic building blocks. Nothing in here knows about Game of Life, so later rule
 
 | Function / type | What it does |
 |---|---|
-| `GLError` | An error class for messages meant for the user (compile errors, no WebGL2). `main.ts` shows these on the page as they are. |
+| `GLError` | An error class for messages meant for the user (compile errors, no WebGL2). `main.ts` shows these on the page as they are. For compile errors it also carries the driver's raw `log`, which the Neural editor formats its own way. |
 | `getWebGL2(canvas)` | Gets a WebGL2 context, with antialiasing etc. turned off; throws a readable error if the browser has none. |
 | `formatCompileError(name, log, source)` | Turns the driver's terse compile log (`ERROR: 0:12: 'foo' : undeclared identifier`) into the message plus the offending source line, marked with `>`, and one line of context either side. |
-| `class Program` | Compiles and links a vertex + fragment shader. `setInt`, `setFloat`, `setVec2` set uniforms by name (locations are cached in a `Map`, like a Python dict). |
+| `class Program` | Compiles and links a vertex + fragment shader. `setInt`, `setFloat`, `setVec2`, `setFloatArray` set uniforms by name (locations are cached in a `Map`, like a Python dict). |
 | `TextureSpec`, `r8Spec(gl)`, `rgba8Spec(gl)`, `r32fSpec(gl)` | Describe a texture's pixel format. R8 = 1 byte per pixel; RGBA8 = 4 bytes; R32F = one 32-bit float (used for Lenia's kernel). |
 | `floatStateSpec(gl)` | Picks a float format the GPU can render into: RGBA32F, else RGBA16F, else throws a `GLError`. It switches on the needed extension. Uses the internal helper `canRenderTo()`, which tries a 1×1 framebuffer. |
 | `createTexture(...)` | Makes a texture with **NEAREST** filtering (never blends neighbouring cells) and **REPEAT** wrapping. Sets `UNPACK_ALIGNMENT` to 1 because WebGL otherwise expects each uploaded row to be a multiple of 4 bytes. |
@@ -251,6 +283,10 @@ GLSL looks like C: `int`, `float`, `bool`, `vec2` (2 floats), `ivec2` (2 ints), 
 ### `lenia.frag`: the Lenia rule
 
 It runs once per cell, with the same maths as `leniaStep()` in `cpuLenia.ts`. A double loop over `-R..R` reads each kernel weight from `u_kernel` (skipping zeros), wraps the neighbour position, and adds up `weight × value`. Then it applies the growth function and clamps. Uniforms: `u_radius`, `u_mu`, `u_sigma`, `u_dt`. Loop bounds can be uniforms in GLSL ES 3.00, so changing the radius doesn't need a recompile, only a new kernel texture.
+
+### `neural.frag`: the Neural rule (a template)
+
+It runs once per cell. It adds up the 3×3 neighbourhood times `u_weights[(dy + 1) * 3 + (dx + 1)]` (row by row from the top-left; index 4 is the cell itself), with wrapping. Then it calls `activation(x)`, whose body is the user's code pasted in at the `//ACTIVATION` line, replaces NaN or infinity with 0 (`isnan`, `isinf`), and clamps to 0..1. This file never compiles as it is; only through `buildNeuralSource()`.
 
 ### `display.frag`: the look (and the view)
 
@@ -310,7 +346,7 @@ const stats: Stats = { generation: 0 };
 let brushCell: [number, number] | null = null;
 let needsDraw = true;
 ```
-- `RULES` lists every rule (in dropdown order); `rule` is the one running.
+- `RULES` lists every rule (in dropdown order: Life, Lenia, Neural); `rule` is the one running.
 - `settings` is edited directly by the control panel; the loop reads it every frame. (Objects are passed by reference in TypeScript, as in Python, so `ui.ts` and `main.ts` see the same object.) Rule-specific settings, like Life's cell size or Lenia's μ, live in the rule modules. `settings.look` holds the Look folder's palette, trail length, glow strength and glow size.
 - `view` is the zoom and pan, shared with `input.ts`.
 - `stats.generation` counts steps since the last Clear/Randomize/preset; the panel shows it.
@@ -369,7 +405,7 @@ Then it runs `displayProgram` with the screen as the target. Its texture inputs 
 
 ### Wiring input and the panel
 
-At the bottom, `main.ts` calls `setupInput(canvas, view, {...})` and `createUI(settings, view, stats, RULES, ruleHost, {...})`. The `{...}` objects are the callbacks: small functions such as `paint: (from, to, alive) => ...` that the other modules call when something happens. `ruleHost` is what rule controls may call (`regrid`, `loadCells`). Every GPU action goes through `safely()`, which shows any error on the page instead of failing silently.
+At the bottom, `main.ts` calls `setupInput(canvas, view, {...})` and `createUI(settings, view, stats, RULES, ruleHost, {...})`. The `{...}` objects are the callbacks: small functions such as `paint: (from, to, alive) => ...` that the other modules call when something happens. `ruleHost` is what rule controls may call (`regrid`, `loadCells`, and `setLook`, which Neural presets use to bring their own colours). Every GPU action goes through `safely()`, which shows any error on the page instead of failing silently.
 
 ### CSS pixels vs device pixels
 
@@ -445,19 +481,20 @@ lil-gui builds a panel from a plain object. `gui.add(settings, 'stepsPerSecond',
 
 | Folder | Controls |
 |---|---|
-| (top) | **Rule** dropdown: Game of Life / Lenia |
+| (top) | **Rule** dropdown: Game of Life / Lenia / Neural |
 | Simulation | Pause/Resume `[Space]`, Step once `[N]` (only enabled while paused), Speed, Generation (read-only) |
 | Grid | Randomize `[R]`, Clear `[C]` |
 | Game of Life settings | Cell size (rebuilds the grid but keeps the pattern) |
 | Lenia settings | Grid width, Kernel radius, Growth centre (μ), Growth width (σ), Time step (dt), Brush type, Load Orbium |
+| Neural settings | Grid width, Show / hide editor `[E]` (the editor itself is a separate card, see section 10b) |
 | Brush | Size (cells) |
 | Look | Palette `[P]`, Trail length (steps), Glow strength, Glow size (cells). Reset to the rule's own look when you switch rules. |
 | View | Zoom, Reset view `[0]`, Text size |
 | — | Show / hide help `[H]` |
 
-**One folder per rule.** `createUI` makes a folder for every rule and lets the rule fill it (`rule.addControls(folder, ruleHost)`). `applyRule()` shows only the active rule's folder (`folder.show(bool)`), puts that rule's name, description and left-drag text into the help card, and refreshes every control's display (`updateDisplay()`), because switching rules changes the speed, brush size and look.
+**One folder per rule.** `createUI` makes a folder for every rule and lets the rule fill it (`rule.addControls(folder, ruleHost)`). `applyRule()` shows only the active rule's folder (`folder.show(bool)`), tells every rule whether it's active (`rule.setActive?.(bool)`; the `?.` means "only if the rule has this method", so Neural can show or hide its editor card), puts that rule's name, description and left-drag text into the help card, and refreshes every control's display (`updateDisplay()`), because switching rules changes the speed, brush size and look.
 
-**The Look controls** call `actions.redraw()` on change, so a new palette or glow shows immediately, even while paused. The `P` key (`buttons.nextPalette`) steps to the next palette in the list and updates the dropdown.
+**The Look controls** use `.listen()`, so they follow changes made elsewhere (a rule switch, a Neural preset), and call `actions.redraw()` on change, so a new palette or glow shows immediately, even while paused. The `P` key (`buttons.nextPalette`) steps to the next palette in the list and updates the dropdown.
 
 **The Rule dropdown** calls `actions.setRule(id)`. If that fails (the GPU can't run the rule), it puts the dropdown back to the previous rule.
 
@@ -478,6 +515,26 @@ A small HTML card (bottom left) that explains the current rule (its title, descr
 ### Keyboard shortcuts
 
 One `keydown` listener on the window looks up the key in a dict of handlers: Space, N, R, C, 0, P, H. It ignores keys while Ctrl/Alt/Cmd is held (browser shortcuts), while you're typing a number into a panel field, and while a dropdown has focus. It also removes focus from any panel button first; otherwise Space would press the focused button as well and pause twice.
+
+---
+
+## 10b. `src/editor.ts`: the Neural rule editor card
+
+A plain HTML card (top left), built by `createEditor(opts)` with `innerHTML` like the help card. `rules/neural.ts` calls it once, from `addControls`, and gets back `setActive`, `toggle` and `refresh`. It knows nothing about WebGL. It edits a shared **`state`** object (`weights` and `code`) and calls functions that `rules/neural.ts` hands it (`compile`, `loadPreset`, `randomizeWeights`, `randomizeGrid`). It's the same callback style as `ui.ts`, and it keeps all GPU work in the rule module.
+
+| Part | What it does |
+|---|---|
+| Preset dropdown | Loads a preset (weights, code, look) and restarts the grid. |
+| 3×3 weight boxes | `<input type="number">`. On every edit, a valid number goes straight into `state.weights[i]`; half-typed values like `-` are ignored. The centre box (the cell itself) has a blue border. |
+| Randomize weights + Symmetric | New random weights from −1 to 1. Symmetric: all corners equal, all edges equal (like every preset), which gives more regular patterns. |
+| Code box | A `<textarea>` between the fixed lines `float activation(float x) {` and `}`. Typing starts the 500 ms debounce timer; Ctrl+Enter compiles at once; Tab inserts two spaces instead of leaving the box. |
+| Status line | Green "✓ Compiled", grey "Typing…", or red: the error with your line number, plus "Still running the last version that worked." |
+| Apply, Randomize grid | Compile now / restart the grid (same as `R`). |
+| × and the `E` key | Hide or show the card; the choice is remembered in `localStorage`. |
+
+**Visibility:** the card shows only while Neural is the active rule (`setActive(true)`) and the user hasn't closed it. Its own `keydown` listener handles `E` (only while Neural is active), with the same guards as `ui.ts`: not while typing in a box, not with Ctrl/Alt/Cmd.
+
+`refresh()` copies `state` back into the inputs after a preset or randomize, and recompiles so the status line is current.
 
 ---
 
@@ -543,6 +600,10 @@ Pure functions, like `cpuLife.ts`. They also build the real kernel the GPU uses,
 
 `LeniaParams` is `{ radius, mu, sigma, dt }`.
 
+## 11c. `src/cpuNeural.ts`: the Neural reference
+
+One pure function, `neuralStep(current, next, width, height, weights, activation)`: for every cell, the 3×3 weighted sum (wrapping), then `clamp(activation(x), 0, 1)` with NaN/infinity → 0, exactly like `neural.frag`. The activation is a **JavaScript function** (`(x) => ...`), because the user's GLSL can't run on the CPU. So the test passes JS versions of a couple of preset formulas.
+
 ---
 
 ## 12. `src/gpuTest.ts`: the CPU-vs-GPU check
@@ -552,7 +613,11 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 - **`testLife`:** a 64×48 grid from a **seeded** random generator (`seededRandom`, the mulberry32 algorithm; same seed, same grid every time, like `random.seed()`). It checks the upload (step 0), then for 100 steps runs `step()` on the CPU and `life.frag` on the GPU and compares every cell. They must match **exactly**.
 - **`testLenia`:** a 48×40 grid with a 24×24 seeded random patch, radius 5. It checks that a float format is available, then runs 10 steps of `leniaStep()` and `lenia.frag` and compares. The values are decimals, so they must match **within 0.006**: the readback is 8-bit (steps of 1/255 ≈ 0.004), because RGBA/UNSIGNED_BYTE is the only guaranteed readback format. The message reports the largest difference seen (normally 0.002, which is just the rounding) and whether 32- or 16-bit floats were used.
 
-`readValues()` does the readback for both: copy into an RGBA8 buffer with `copy.frag`, `readPixelsRGBA`, keep the red channel as 0..1.
+- **`testNeural`:** two presets on a 48×40 grid, through `neural.frag` (with the preset's GLSL, via `buildNeuralSource`) and `neuralStep()` (with the same formula in JS):
+  - **Game of Life** from a 0/1 grid, 50 steps: must match `neuralStep` **and the real Game of Life (`cpuLife.ts`) exactly**. This proves the weight order, the convolution and the wrapping are right;
+  - **Worms** from random values, 10 steps: within 0.006.
+
+`readValues()` does the readback for all of them: copy into an RGBA8 buffer with `copy.frag`, `readPixelsRGBA`, keep the red channel as 0..1.
 
 `main.ts` shows the combined result (one line per rule) in a green or red box. `finally` blocks (same as Python's) free all GPU memory and the test context, even when a check returns early.
 
@@ -616,3 +681,9 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 - **Separable blur**: a 2D blur done as a horizontal 1D blur followed by a vertical one; much cheaper.
 - **LINEAR filtering**: reading a texture between texel centres blends the nearest four texels (smooth), unlike NEAREST (sharp). Only the glow uses it.
 - **Screen blend**: `1 - (1 - a) × (1 - b)`: combines two colours like overlapping light, never past white.
+- **Activation function**: the function that turns a cell's weighted sum `x` into its new value (Neural rule); the name comes from neural networks.
+- **Array uniform**: a uniform holding a list, e.g. `uniform float u_weights[9]`, set with `uniform1fv`.
+- **Shader template / code injection**: shader source with a placeholder that's replaced by user code before compiling.
+- **`#line`**: a GLSL directive that renumbers the following lines, so error messages point at the user's own lines.
+- **Debounce**: wait until input has paused (here 500 ms) before acting, so we don't recompile on every keystroke.
+- **NaN**: "not a number", the result of undefined maths like `0.0 / 0.0`; it spreads through every calculation it touches.

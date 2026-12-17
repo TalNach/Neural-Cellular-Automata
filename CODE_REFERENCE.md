@@ -2,7 +2,7 @@
 
 Every file in the project and every function in it: what it does, what goes in, what comes out, and who uses it. It's meant for looking things up. For the bigger ideas (what a texture or shader is, why ping-pong) see `CODE_GUIDE.md`; for the history see `STAGES.md`.
 
-**Up to date with:** Stage 4b (palettes, trails, glow).
+**Up to date with:** Stage 5 (Neural rule and live rule editor).
 
 How to read the signatures: `name(param: type, other = default): ReturnType`. `void` means it returns nothing (Python's `None`). `[number, number]` is a pair of numbers (a tuple). A `?` after a parameter name means it's optional.
 
@@ -19,11 +19,14 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 - [`src/rules/rule.ts`](#srcrulesrulets): the Rule interface
 - [`src/rules/life.ts`](#srcruleslifets): Game of Life rule
 - [`src/rules/lenia.ts`](#srcrulesleniats): Lenia rule
+- [`src/rules/neural.ts`](#srcrulesneuralts): Neural rule (presets, code injection, compiling)
+- [`src/editor.ts`](#srceditorts): the Neural rule editor card
 - [`src/cpuLife.ts`](#srccpulifets): CPU Game of Life (reference)
 - [`src/cpuLenia.ts`](#srccpuleniats): CPU Lenia (reference)
+- [`src/cpuNeural.ts`](#srccpuneuralts): CPU Neural step (reference)
 - [`src/gpuTest.ts`](#srcgputestts): CPU-vs-GPU check
 - [`src/style.css`](#srcstylecss)
-- [Shaders](#shaders-srcshaders): `fullscreen.vert`, `life.frag`, `lenia.frag`, `display.frag`, `copy.frag`, `paint.frag`, `stamp.frag`, `trail.frag`, `blur.frag`
+- [Shaders](#shaders-srcshaders): `fullscreen.vert`, `life.frag`, `lenia.frag`, `display.frag`, `copy.frag`, `paint.frag`, `stamp.frag`, `trail.frag`, `blur.frag`, `neural.frag`
 
 ---
 
@@ -53,7 +56,7 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 
 | Name | Type | Meaning |
 |---|---|---|
-| `RULES` | `Rule[]` | Every rule, in Rule-dropdown order: `[lifeRule, leniaRule]`. |
+| `RULES` | `Rule[]` | Every rule, in Rule-dropdown order: `[lifeRule, leniaRule, neuralRule]`. |
 | `rule` | `Rule` | The rule currently running. |
 | `params` | `URLSearchParams` | The URL's query string. Only `?test=1` is used. |
 | `settings` | `Settings` | `ruleId`, `paused`, `stepsPerSecond`, `brushSize`, `look` (palette, trailLength, glow, glowSize). Edited by the panel, read by the loop. |
@@ -71,7 +74,7 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 | `lastStamp` | `[number, number]` | Where the last stamp of the current drag was placed. |
 | `MAX_STEPS_PER_FRAME` | `5` | The most simulation steps run in one animation frame. |
 | `lastTime`, `accumulated`, `frameId` | `number` | Loop bookkeeping: time of the last frame, time not yet turned into steps, and the id needed to cancel the loop. |
-| `ruleHost` | `RuleHost` | What rule controls may ask for: `regrid` and `loadCells` (both wrapped in `safely`). |
+| `ruleHost` | `RuleHost` | What rule controls may ask for: `regrid` and `loadCells` (both wrapped in `safely`), and `setLook` (copies a look into `settings.look` and redraws). |
 
 ### Functions
 
@@ -166,7 +169,7 @@ Runs `action` only if the GPU context is alive, and shows any error on the page.
 **Role:** reusable WebGL2 building blocks. It knows nothing about Game of Life; any rule is just programs reading and writing textures.
 
 ### `class GLError extends Error`
-An error whose message is meant for the user (compile errors, no WebGL2, bad texture format). `main.ts` shows it on the page as is.
+An error whose message is meant for the user (compile errors, no WebGL2, bad texture format). `main.ts` shows it on the page as is. `constructor(message, log?)`: for shader compile errors, `log` holds the driver's raw error log (used by the Neural editor to show errors in the user's own line numbers).
 
 ### `getWebGL2(canvas: HTMLCanvasElement): WebGL2RenderingContext`
 Gets a WebGL2 context with antialiasing, alpha, depth and stencil turned off (we draw crisp 2D cells). Throws `GLError` if the browser or GPU has no WebGL2.
@@ -188,6 +191,7 @@ A linked shader program: vertex shader plus fragment shader.
 | `setInt(name, value)` | Sets an `int` (or sampler) uniform. |
 | `setFloat(name, value)` | Sets a `float` uniform. |
 | `setVec2(name, x, y)` | Sets a `vec2` uniform. |
+| `setFloatArray(name, values: number[])` | Sets a `float name[n]` array uniform (`uniform1fv`), e.g. the Neural rule's 9 weights. |
 | `delete()` | Frees the program on the GPU. |
 
 The setters only work while this program is in use, so call them inside `runPass`'s `setUniforms` callback.
@@ -323,9 +327,9 @@ Builds the whole UI. `rules` is the list of rules (for the dropdown and folders)
 | Grid folder | Randomize, Clear. |
 | Rule folders | One per rule (`"<name> settings"`), filled by `rule.addControls(folder, ruleHost)`; kept in `ruleFolders`. |
 | Brush folder | Size (1–60 cells). |
-| Look folder | Palette `[P]` dropdown (`paletteControl`), Trail length (0–60 steps), Glow strength (0–2), Glow size (0.5–10 cells). Bound to `settings.look`; each calls `actions.redraw()` on change. |
+| Look folder | Palette `[P]` dropdown (`paletteControl`), Trail length (0–60 steps), Glow strength (0–2), Glow size (0.5–10 cells). Bound to `settings.look` with `.listen()` (so they follow rule switches and Neural presets); each calls `actions.redraw()` on change. |
 | View folder | Zoom (1–32, a get/set proxy over `view.zoom`), Reset view, Text size (0.6–2, saved). |
-| `applyRule()` | Shows only the active rule's folder, fills the help card's title, description and left-drag text from the rule, and refreshes every control's display (speed, brush size and look change on switch). |
+| `applyRule()` | Calls `setActive?.(isActive)` on every rule, shows only the active rule's folder, fills the help card's title, description and left-drag text from the rule, and refreshes every control's display (speed, brush size and look change on switch). |
 | `togglePause()` | Flips `settings.paused` and calls `refreshPaused()`. |
 | `refreshPaused()` | Updates the pause button label, enables Step once only while paused, and shows or hides the badge. |
 | `keydown` listener | Space, N, R, C, 0, P, H map to the `buttons` functions. Ignored while Ctrl/Alt/Cmd is held, while typing in a panel field, or while a dropdown has focus; unfocuses panel buttons first so Space doesn't trigger twice. |
@@ -340,7 +344,7 @@ Builds the whole UI. `rules` is the list of rules (for the dropdown and folders)
 What left-drag paints: `{ kind: 'solid' }` (cells become 1), `{ kind: 'noise' }` (random values) or `{ kind: 'stamp', pattern }` (places a square pattern of values, randomly rotated). Right-drag always erases.
 
 ### `interface RuleHost`
-What a rule's panel controls can ask the app to do: `regrid()` (grid size setting changed; rebuild keeping the cells) and `loadCells(make)` (replace every cell with `make(width, height)`).
+What a rule's panel controls can ask the app to do: `regrid()` (grid size setting changed; rebuild keeping the cells), `loadCells(make)` (replace every cell with `make(width, height)`) and `setLook(look)` (change palette, trails and glow).
 
 ### `interface Rule`
 
@@ -359,6 +363,7 @@ What a rule's panel controls can ask the app to do: `regrid()` (grid size settin
 | `makeCells(w, h, random)` | Starting cells in the upload format: random or empty. |
 | `step(gl, from, to)` | One simulation step. |
 | `addControls(folder, host)` | Add the rule's controls to its panel folder. |
+| `setActive?(active)` | Optional. Called by `ui.ts` with `true` for the rule that just became active and `false` for the others. Used by Neural to show/hide its editor card. |
 
 ### `tip(controller, text): Controller`
 Adds a hover tooltip (HTML `title`) to a lil-gui control and returns it, so calls can be chained. Used by `ui.ts` and the rules.
@@ -434,6 +439,87 @@ An empty grid with a few Orbiums (about one per 80×80 cells, 1–12) at random 
 
 ---
 
+## `src/rules/neural.ts`
+
+**Role:** the Neural rule (in the style of neuralpatterns.io): presets, pasting the user's activation code into `neural.frag`, compiling with fallback to the last working program, and creating the editor card.
+
+| Name | What it is |
+|---|---|
+| `interface NeuralPreset` | `{ name, weights: number[9], activation: string, look: Look, start: 'noise' \| 'binary' }`. `start` says how Randomize fills the grid. |
+| `look(palette, glow = 0, glowSize = 2, trailLength = 0): Look` *(internal)* | Shorthand for writing a preset's look. |
+| `NEURAL_PRESETS` (exported) | Worms, Mitosis, Slime mould, Waves, Stars, Pathways, Game of Life. Also used by the test. |
+| `DEFAULT_PRESET` | Worms. |
+| `GRID_WIDTHS`, `grid` | Grid width options `[256, 384, 512, 768, 1024]`; the setting `{ width: 512 }`. |
+| `state: EditorState` | `{ weights, code }`, shared with the editor. `step()` reads `state.weights` every step. |
+| `preset` | The preset loaded last (for `defaults.look`, Randomize's start pattern, the dropdown). |
+| `workingCode` | The last activation code that compiled; rebuilt after a context loss. |
+| `gl`, `vertexSource`, `program`, `spec`, `specError`, `editor` | The context, the vertex shader source, the running program (or null), the float format (or the reason there isn't one), and the editor card. |
+
+**`buildNeuralSource(code: string): string`** (exported)
+Returns `neural.frag` with the `//ACTIVATION` line replaced by `#line 1`, `code`, and `#line <next template line>`, so compile errors in `code` report the user's own line numbers. Used by `compile()` and by the test.
+
+**`describeCompileError(log, code): string`** *(internal)*
+Turns each `ERROR: 0:N: message` line of the driver log into `Line N: message` plus that line of `code`. Errors outside the user's lines become a hint about a missing semicolon, bracket or return. Lines that don't match the pattern are skipped. If nothing matches, the raw log is returned.
+
+**`compile(code): string | null`** *(internal)*
+Builds a new `Program` from `buildNeuralSource(code)`. On success: deletes the old program, uses the new one, remembers `workingCode`, returns `null`. On failure: keeps the old program and returns the error text (via `describeCompileError` when the error has a log).
+
+**`randomCells(width, height): Float32Array`** *(internal)*
+RGBA float grid: random 0..1 in red, or 0/1 cells (30% alive) if `preset.start` is `'binary'`.
+
+**`randomWeights(symmetric): number[]`** *(internal)*
+Nine random weights in −1..1 (3 decimals). Symmetric: one value for the four corners, one for the four edges, one for the centre.
+
+`neuralRule`'s parts:
+- `defaults`: a **getter** returning 60 steps/s, brush 6 and a copy of `preset.look`, so switching back to Neural restores the last preset's colours.
+- `init`: recompiles `workingCode` (or the default preset if that fails) and finds a float format without failing startup.
+- `stateSpec`, `gridSize`, `cellSize`: as Lenia (fixed width, height from the window's shape).
+- `makeCells`: `randomCells` or empty.
+- `step`: one pass of `program` with `u_weights = state.weights` (does nothing if there's no program).
+- `brush`: solid. No gaps; `fixedGrid` true.
+- `addControls(folder, host)`: defines `loadPreset(name)` (sets `preset`, weights and code, compiles, `host.setLook`, `host.loadCells(randomCells)`, `editor.refresh()`), creates the editor card with `createEditor`, and adds Grid width (→ `regrid`) and Show / hide editor `[E]`.
+- `setActive(active)`: `editor.setActive(active)`.
+
+---
+
+## `src/editor.ts`
+
+**Role:** the Neural rule editor card (HTML). It edits the shared `EditorState` and calls the functions in `EditorOptions`; it never touches the GPU.
+
+### `interface EditorState`
+`{ weights: number[], code: string }`: the 9 weights (row by row from the top-left; index 4 = the cell itself) and the activation body as typed.
+
+### `interface EditorOptions`
+`{ state, presetNames, currentPreset(), compile(code) → string | null, loadPreset(name), randomizeWeights(symmetric), randomizeGrid() }`.
+
+### `interface Editor`
+`{ setActive(active), toggle(), refresh() }`.
+
+### Constants
+`HIDDEN_KEY = 'nca.editorHidden'` (remembers if the card was closed); `COMPILE_DELAY_MS = 500`.
+
+### `escapeHtml(text): string` *(internal)*
+Escapes `& < > "` so preset names are safe inside `innerHTML`.
+
+### `createEditor(opts: EditorOptions): Editor`
+Builds the card and returns its controls. Inside it:
+
+| Piece | What it does |
+|---|---|
+| Preset `<select>` | On change: `opts.loadPreset(value)`, then unfocus it. |
+| `weightInputs` | Nine number inputs in a 3×3 CSS grid; each `input` event writes a valid number into `state.weights[i]` (live, no recompile). |
+| `showStatus(error)` | Green "✓ Compiled" for `null`, else red error text plus "Still running the last version that worked." |
+| `compileNow()` | Cancels the timer, copies the textarea into `state.code`, calls `opts.compile`, shows the result. |
+| textarea `input` | Shows "Typing…" and restarts the 500 ms timer that calls `compileNow` (debounce). |
+| textarea `keydown` | Ctrl/Cmd+Enter → `compileNow`; Tab → insert two spaces. |
+| Buttons | Randomize weights (`opts.randomizeWeights(symmetric checkbox)`), Apply (`compileNow`), Randomize grid (`opts.randomizeGrid`), × (`toggle`). |
+| `updateVisible()` | Card visible only if the rule is active and not closed by the user. |
+| `toggle()` | Flips "closed by user", saves it in `localStorage`, updates visibility. |
+| window `keydown` | `E` toggles the card while Neural is active (not while typing, not with Ctrl/Alt/Cmd, not on a dropdown). |
+| `refresh()` | Copies `state` into the inputs, sets the preset dropdown to `opts.currentPreset()`, recompiles and shows the status. |
+
+---
+
 ## `src/look.ts`
 
 **Role:** the look settings and their data: colour palettes, building palette lookup tables, and the trail fade maths. No GPU code; `main.ts` uploads what it builds.
@@ -500,6 +586,15 @@ One Lenia step with wrapping edges. For every cell: `u` = sum of kernel weight �
 
 ---
 
+## `src/cpuNeural.ts`
+
+**Role:** the Neural rule on the CPU, the test reference. Pure.
+
+### `neuralStep(current, next, width, height, weights: number[], activation: (x: number) => number): void`
+For every cell: `x` = the 3×3 neighbourhood times `weights` (index `(dy + 1) * 3 + (dx + 1)`, wrapping), then `next = clamp(activation(x), 0, 1)`, with non-finite results (NaN, ±infinity) → 0. One value per cell, row 0 first. Used by `gpuTest.ts`.
+
+---
+
 ## `src/gpuTest.ts`
 
 **Role:** the dev-only check at `?test=1`. It proves each GPU rule matches its CPU reference.
@@ -519,8 +614,15 @@ Seeded 30% random grid → GPU. It checks the upload, then for each step runs `s
 ### `testLenia(gl, copy, width = 48, height = 40, steps = 10, seed = 777): TestResult` *(internal)*
 R = 5, μ 0.15, σ 0.03, dt 0.1; a 24×24 seeded random patch. It gets a float format (FAIL with the reason if none), uploads, then runs `leniaStep()` (CPU) and `lenia.frag` (GPU) and requires every cell to match within **0.006** (the 8-bit readback rounds to 1/255). On success it reports the float precision used, the largest difference and the total mass.
 
+### `testNeural(gl, copy, width = 48, height = 40, seed = 4242): TestResult` *(internal)*
+Gets a float format, then for two presets compiles `buildNeuralSource(preset.activation)` and runs it against `neuralStep()` with a JS version of the same formula:
+- **Game of Life**: 0/1 start (30%), 50 steps, must match exactly, and also match `cpuLife`'s `step()` exactly;
+- **Worms**: random start, 10 steps, within 0.006.
+
+Reports the first mismatch (preset, step, cell) or one summary line.
+
 ### `runGpuTest(): TestResult`
-Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs `testLife` and `testLenia`, and returns PASS only if both pass, with one message line per rule. It always frees the context (`finally`).
+Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs `testLife`, `testLenia` and `testNeural`, and returns PASS only if all pass, with one message line per rule. It always frees the context (`finally`).
 
 ---
 
@@ -537,6 +639,7 @@ Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs 
 | `.paused-badge` | Top centre; clicks pass through. |
 | `.help-card` and its `h2`, `p`, `table`, `td`, `kbd`, `.help-tip` | The help card layout. |
 | `.help-close` | The × button. |
+| `.editor-card` and its parts (`h2`, `h3`, `kbd`, `code`, `.editor-hint`, `.editor-row`, inputs and buttons, `.editor-weights`, `.editor-centre`, `.editor-code-line`, `.editor-code`, `.editor-status` `.ok` / `.error`) | The Neural rule editor: top-left card, 360 px × `--ui-scale`, scrolls if taller than the window; 3-column weight grid; monospace code box; green/red status line. |
 | `.error-box` | Red error message, top of the page. |
 | `.test-box`, `.pass`, `.fail` | The `?test=1` result: green or red. |
 
@@ -642,3 +745,13 @@ Output: `outGlow` (the blurred brightness in `.rgb`).
 
 - **`float brightness(ivec2 p, ivec2 size)`**: `max(u_a, u_b)` at `p`, wrapped around the edges.
 - **`main()`**: weighted average of the cells from −radius to +radius along `u_dir`, with weights `exp(-i² / 2σ²)`, divided by the total weight. `radius = min(ceil(2σ), 24)`.
+
+### `neural.frag`: the Neural rule (template)
+Uniforms:
+- `u_state`: current values (red channel);
+- `u_weights[9]`: the filter, row by row from the top-left (index 4 = the cell itself).
+
+Output: `outState` (new value in `.r`).
+
+- **`float activation(float x)`**: its body is the `//ACTIVATION` line, replaced with the user's code by `buildNeuralSource()`. The template doesn't compile on its own.
+- **`main()`**: `x` = sum over the 3×3 neighbourhood of `u_weights[(dy + 1) * 3 + (dx + 1)] × value` (wrapping with `(pos + d + size) % size`); `v = activation(x)`; NaN or infinity → 0; output `clamp(v, 0, 1)`.
