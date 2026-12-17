@@ -176,7 +176,7 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ## Stage 4b: Visuals (palettes, trails, glow)
 
-**Commit:** not yet committed.
+**Commit:** `1654391`, "Add colour palettes, fading trails and glow" (2026-12-17).
 
 **Goal:** make it look good: colour palettes, fading trails behind moving cells, and a soft glow. All of it is display-only, so the rules and the CPU-vs-GPU test don't change.
 
