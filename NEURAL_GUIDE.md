@@ -47,6 +47,7 @@ That's all. The magic is that every cell does this at once, over and over, and p
 | `Space` | Pause / resume |
 | `N` | One step at a time (while paused) |
 | `P` | Next colour palette |
+| `S` | Save a screenshot (PNG) |
 | `C` | Clear the grid |
 | `H` | Show / hide the help card |
 | Left-drag | Draw bright cells (value 1) |
@@ -83,6 +84,12 @@ From top to bottom:
   ```
   **The last working version keeps running**, so a typo never breaks the picture. Fix the line and it turns green again.
 
+**Start.** How **Randomize grid** (and `R`) fills the grid:
+- **Random values (0 to 1):** every cell gets a random value. Right for most rules.
+- **0 and 1 cells:** 30% of cells are exactly 1, the rest exactly 0. Needed for Game of Life-style rules, which test for exact whole numbers (`x == 3.0`). A random value like 0.37 would never add up to exactly 3.
+
+Presets set this for you; change it when you build such a rule by hand.
+
 **Randomize grid [R].** A fresh random start with the current rule.
 
 ---
@@ -98,6 +105,8 @@ From top to bottom:
 | **Stars** | A field of twinkling points | like Waves, with left/right edges −0.759 | `abs(x)` |
 | **Pathways** | Thin lines that grow into maze-like paths | a plus shape: edges and centre 1, corners 0 | `1.0 / pow(2.0, d * d)` with `d = x - 3.5` |
 | **Game of Life** | Conway's Game of Life, rebuilt from weights | all 1, centre 9 | alive if `x` is 3, 11 or 12 |
+
+**Smoothing.** Each preset also sets the **Smoothing** slider (in the panel's **Look** folder): 0.85 for Worms, around 0.5 for most others, 0 for Game of Life. See section 5b for what it does and why.
 
 **How Game of Life fits in.** Cells are only 0 or 1. With the centre weight 9 and the others 1, `x` = (number of live neighbours) + (9 if the cell itself is alive). So:
 - `x == 3`: a dead cell with exactly 3 neighbours, **born**;
@@ -157,6 +166,25 @@ Handy built-in functions:
 
 ---
 
+## 5b. Flicker and the Smoothing slider
+
+Many Neural rules make cells **flip back and forth on every step**: bright, dark, bright, dark. At 60 steps per second that looks like strobing. Worms is the extreme case: measured on the CPU, its cells change by about 0.37 *on average every step*, even though the worms themselves move slowly.
+
+**Smoothing** (in the panel's **Look** folder) fixes the picture without touching the simulation. Each step, the picture moves only part of the way towards the new cells:
+
+```
+picture = old picture + (1 - smoothing) × (new cells - old picture)
+```
+
+With smoothing 0.85, the picture moves 15% of the way each step. A cell that flips every step averages out to a steady middle value, but the worms, which stay put for many steps, still show clearly. For Worms this cuts the frame-to-frame flicker about tenfold.
+
+- **0** = off: you see the exact cells (best for Game of Life).
+- **Higher** = calmer, but fast changes blur slightly, and a new pattern takes a few steps to "develop".
+- It only affects the picture, never the rule itself. (It is saved in presets and share links, like the other Look settings.)
+- Painting still shows instantly, even while paused.
+
+---
+
 ## 6. Things to try
 
 These are experiments. Nobody knows exactly what you'll get, which is the point.
@@ -169,7 +197,12 @@ These are experiments. Nobody knows exactly what you'll get, which is the point.
 6. **Draw into it.** Pause (`Space`), draw a shape with the mouse, and step with `N` to watch how the rule treats it.
 7. **Change the look.** Open **Look** in the panel. Try a different palette (`P`), add **Trail length** to see where things have been, or raise **Glow strength**.
 
-Tip: when you find something you like, write down the 9 weights and the formula. Saving and sharing presets is planned for a later stage (Stage 7).
+8. **Compare with and without Smoothing.** Load **Worms** and drag **Smoothing** from 0.85 down to 0. That strobing at 0 is what the rule really does each step.
+
+**When you find something you like, keep it:** open **Presets & sharing** in the panel.
+- Type a **Name** and press **Save current settings**. It's stored in this browser and appears under **My presets** (pick it and press **Load selected**).
+- **Copy share link** copies a link with everything: weights, formula, Start, colours, speed. Anyone who opens it gets your rule, starting from a fresh random grid. (A link holds settings, not the cells.)
+- **Screenshot [S]** downloads a PNG of the picture.
 
 ---
 
@@ -178,6 +211,8 @@ Tip: when you find something you like, write down the 9 weights and the formula.
 | Problem | What to do |
 |---|---|
 | The screen went black / empty | The rule died out. Press **R**. If it dies again at once, the rule may simply not sustain anything. Try other weights. |
+| It flickers or strobes | Raise **Smoothing** in the **Look** folder (see section 5b). |
+| Game of Life rebuilt by hand dies at once after `R` | Set **Start** to **0 and 1 cells**: Life needs cells that are exactly 0 or 1. |
 | The screen is all white or all one colour | The rule pushes everything to 1. Try smaller weights, or an activation that returns small values near `x = 0`. |
 | Red error in the status line | Read the line it points at. Common causes: a missing `;`, a missing `return`, `1` instead of `1.0`, or a misspelled name. |
 | The editor card covers the help card | Press `H` to hide the help, or `E` to hide the editor. |

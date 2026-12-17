@@ -10,6 +10,8 @@ import { buildKernel, leniaStep, type LeniaParams } from './cpuLenia';
 import { createGrid, randomize, step } from './cpuLife';
 import { neuralStep } from './cpuNeural';
 import { NEURAL_PRESETS, buildNeuralSource } from './rules/neural';
+import type { Rule } from './rules/rule';
+import { decodeSnapshot, encodeSnapshot, type Snapshot } from './share';
 import {
   GLError,
   Program,
@@ -271,12 +273,46 @@ function testNeural(gl: WebGL2RenderingContext, copy: Program, width = 48, heigh
   return { pass: true, message: `Neural PASS on a ${width}x${height} grid: ${lines.join('; ')}.` };
 }
 
-/** Run every rule's check. Passes only if all pass. */
-export function runGpuTest(): TestResult {
+/**
+ * Share links (no GPU): every rule's current settings, plus a Neural
+ * activation full of characters that mean something in a URL (& # = + %,
+ * spaces, line breaks, non-ASCII), must survive settings -> link text ->
+ * settings unchanged.
+ */
+function testShare(rules: Rule[]): TestResult {
+  const tricky = '// a & b # c = d + e % f\nfloat y = x * 0.5; // ünïcödé\nreturn abs(y);';
+  const cases: Snapshot[] = rules.map((r) => ({
+    rule: r.id,
+    stepsPerSecond: r.defaults.stepsPerSecond,
+    brushSize: r.defaults.brushSize,
+    look: { ...r.defaults.look },
+    ruleSettings: r.getSettings(),
+  }));
+  const neural = cases.find((c) => c.rule === 'neural');
+  if (neural) cases.push({ ...neural, ruleSettings: { ...neural.ruleSettings, code: tricky } });
+  for (const original of cases) {
+    const text = encodeSnapshot(original);
+    const decoded = decodeSnapshot(text, rules.map((r) => r.id), (id) => rules.find((r) => r.id === id)!.defaults);
+    const same = decoded !== null && decoded.problems.length === 0 &&
+      JSON.stringify(decoded.snapshot) === JSON.stringify(original);
+    if (!same) {
+      return {
+        pass: false,
+        message:
+          `Share FAIL (${original.rule}): settings changed on the way through a link.\n` +
+          `before: ${JSON.stringify(original)}\nafter:  ${JSON.stringify(decoded)}`,
+      };
+    }
+  }
+  return { pass: true, message: `Share PASS: ${cases.length} snapshots survive a round trip through a link unchanged.` };
+}
+
+/** Run every rule's check, and the share-link check. Passes only if all pass. */
+export function runGpuTest(rules: Rule[]): TestResult {
   const gl = getWebGL2(document.createElement('canvas'));
   const copy = new Program(gl, vertexSource, copySource, 'copy.frag');
   try {
-    const results = [testLife(gl, copy), testLenia(gl, copy), testNeural(gl, copy)];
+    const results = [testLife(gl, copy), testLenia(gl, copy), testNeural(gl, copy), testShare(rules)];
     return {
       pass: results.every((r) => r.pass),
       message: results.map((r) => r.message).join('\n'),

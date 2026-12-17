@@ -2,7 +2,7 @@
 
 Every file in the project and every function in it: what it does, what goes in, what comes out, and who uses it. It's meant for looking things up. For the bigger ideas (what a texture or shader is, why ping-pong) see `CODE_GUIDE.md`; for the history see `STAGES.md`.
 
-**Up to date with:** Stage 5 (Neural rule and live rule editor).
+**Up to date with:** Stage 7 (share links, saved presets, screenshots, Smoothing, Neural Start pattern).
 
 How to read the signatures: `name(param: type, other = default): ReturnType`. `void` means it returns nothing (Python's `None`). `[number, number]` is a pair of numbers (a tuple). A `?` after a parameter name means it's optional.
 
@@ -14,7 +14,8 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 - [`src/main.ts`](#srcmaints): entry point
 - [`src/gl.ts`](#srcglts): WebGL2 helpers
 - [`src/input.ts`](#srcinputts): mouse, zoom, pan
-- [`src/ui.ts`](#srcuits): control panel, keys, help card
+- [`src/ui.ts`](#srcuits): control panel, keys, help card, toasts
+- [`src/share.ts`](#srcsharets): share links and saved presets
 - [`src/look.ts`](#srclookts): palettes, Look settings, trail fade
 - [`src/rules/rule.ts`](#srcrulesrulets): the Rule interface
 - [`src/rules/life.ts`](#srcruleslifets): Game of Life rule
@@ -26,7 +27,7 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 - [`src/cpuNeural.ts`](#srccpuneuralts): CPU Neural step (reference)
 - [`src/gpuTest.ts`](#srcgputestts): CPU-vs-GPU check
 - [`src/style.css`](#srcstylecss)
-- [Shaders](#shaders-srcshaders): `fullscreen.vert`, `life.frag`, `lenia.frag`, `display.frag`, `copy.frag`, `paint.frag`, `stamp.frag`, `trail.frag`, `blur.frag`, `neural.frag`
+- [Shaders](#shaders-srcshaders): `fullscreen.vert`, `life.frag`, `lenia.frag`, `display.frag`, `copy.frag`, `paint.frag`, `stamp.frag`, `trail.frag`, `blur.frag`, `smooth.frag`, `neural.frag`
 
 ---
 
@@ -59,23 +60,25 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 |---|---|---|
 | `RULES` | `Rule[]` | Every rule, in Rule-dropdown order: `[lifeRule, leniaRule, neuralRule]`. |
 | `rule` | `Rule` | The rule currently running. |
-| `params` | `URLSearchParams` | The URL's query string. Only `?test=1` is used. |
-| `settings` | `Settings` | `ruleId`, `paused`, `stepsPerSecond`, `brushSize`, `look` (palette, trailLength, glow, glowSize). Edited by the panel, read by the loop. |
+| `params` | `URLSearchParams` | The URL's query string. Only `?test=1` is used (share-link settings go after `#`). |
+| `settings` | `Settings` | `ruleId`, `paused`, `stepsPerSecond`, `brushSize`, `look` (palette, trailLength, glow, glowSize, smoothing). Edited by the panel, read by the loop. |
 | `view` | `View` | `zoom` and pan `offsetX` / `offsetY`. Shared with `input.ts` and `ui.ts`. |
 | `stats` | `Stats` | `generation`: steps since the last Clear/Randomize/preset. |
 | `brushCell` | `[number, number] \| null` | Where to draw the brush preview (a cell centre), or `null` to hide it. |
 | `needsDraw` | `boolean` | Redraw on the next frame even if no simulation step happened. |
 | `canvas`, `gl` | | The page's canvas and its WebGL2 context. |
-| `displayProgram`, `copyProgram`, `paintProgram`, `stampProgram`, `trailProgram`, `blurProgram` | `Program` | The shared shader programs (rules compile their own). |
+| `displayProgram`, `copyProgram`, `paintProgram`, `stampProgram`, `trailProgram`, `blurProgram`, `smoothProgram` | `Program` | The shared shader programs (rules compile their own). |
 | `paletteTextures` | `Map<string, WebGLTexture>` | One 256×1 RGBA8 colour lookup texture per palette name. |
 | `patternTextures` | `Map<number[][], WebGLTexture>` | Stamp patterns already uploaded to the GPU. |
 | `current`, `next` | `StateBuffer \| null` | The ping-pong pair: read `current`, write `next`, swap. |
+| `shown`, `shownNext` | `StateBuffer \| null` | Display-only ping-pong pair for the smoothed picture (the rule's own state format, grid size). The display, trails and glow read `shown`. |
 | `trail`, `trailNext` | `StateBuffer \| null` | Display-only ping-pong pair for the fading trails (RGBA8, grid size). |
 | `glowTmp`, `glow` | `StateBuffer \| null` | Display-only glow: after the horizontal blur, and after both blurs (`glow` uses LINEAR filtering). |
 | `lastStamp` | `[number, number]` | Where the last stamp of the current drag was placed. |
 | `MAX_STEPS_PER_FRAME` | `5` | The most simulation steps run in one animation frame. |
 | `lastTime`, `accumulated`, `frameId` | `number` | Loop bookkeeping: time of the last frame, time not yet turned into steps, and the id needed to cancel the loop. |
 | `ruleHost` | `RuleHost` | What rule controls may ask for: `regrid` and `loadCells` (both wrapped in `safely`), and `setLook` (copies a look into `settings.look` and redraws). |
+| `ui` | `UIHandle` | What `createUI` returned: `refresh()`, called after a link is applied. |
 
 ### Functions
 
@@ -89,7 +92,7 @@ Adds a box with `message` to the page and logs it to the console. `className` pi
 Turns a caught error into display text. A `GLError` is shown as is; anything else gets an "Unexpected error:" prefix and its stack trace.
 
 **`initGL(): void`**
-Gets the WebGL2 context, compiles the six shared programs, clears the pattern texture cache, uploads every palette's lookup texture (`buildPaletteLUT`), and calls `init()` on every rule (each compiles its own shader). Sets `current` / `next` and the trail/glow buffers to `null`. Throws `GLError` on failure. Called by `start()`.
+Gets the WebGL2 context, compiles the seven shared programs, clears the pattern texture cache, uploads every palette's lookup texture (`buildPaletteLUT`), and calls `init()` on every rule (each compiles its own shader). Sets `current` / `next` and the display-only buffers (`shown`, trail, glow) to `null`. Throws `GLError` on failure. Called by `start()`.
 
 **`wantedGridSize(): [number, number]`**
 The current rule's `gridSize()`, limited to 1..`MAX_TEXTURE_SIZE`.
@@ -101,7 +104,7 @@ On-screen cell size in CSS px at zoom 1, from `rule.cellSize(grid width)`. Also 
 Recreates `next` with the same size and format as `current`.
 
 **`resetLookBuffers(): void`**
-Deletes and recreates `trail`, `trailNext`, `glowTmp` and `glow` at the grid's size, all empty (RGBA8), and switches `glow` to LINEAR filtering. Called by `freshGrid`, `regrid` and `loadCells`, so trails restart whenever the grid is replaced.
+Deletes and recreates the display-only buffers at the grid's size: `shown` / `shownNext` in the rule's `stateSpec()` (`shown` starts as a `copy.frag` copy of `current`), and `trail`, `trailNext`, `glowTmp`, `glow` empty (RGBA8), with `glow` switched to LINEAR filtering. Called by `freshGrid`, `regrid` and `loadCells`, so smoothing and trails restart whenever the grid is replaced.
 
 **`freshGrid(): void`**
 A brand-new grid for the current rule at its wanted size, filled with `rule.makeCells(w, h, true)` (random). Resets the generation count and wraps the view. Used at startup and on rule switch.
@@ -122,25 +125,31 @@ Resizes the canvas; if the rule's grid follows the window (`!rule.fixedGrid`) al
 Switches to the rule with this id: checks the GPU supports it (`stateSpec()`; shows the error and returns `false` if not), applies its default speed, brush size and look (`Object.assign` into `settings.look`, which the panel is bound to), resets the view, and makes a fresh grid. Returns `true` on success.
 
 **`simulateStep(): void`**
-One generation: `rule.step(gl, current, next)`, swap, `stats.generation++`, then `updateTrails()`.
+One generation: `rule.step(gl, current, next)`, swap, `stats.generation++`, then `updateShown()` and `updateTrails()`.
+
+**`updateShown(): void`**
+One `smooth.frag` pass: new cells + old `shown` → `shownNext`, with `u_amount = 1 − settings.look.smoothing`; then swaps `shown` / `shownNext`.
 
 **`updateTrails(): void`**
-One `trail.frag` pass: new state + old `trail` → `trailNext`, with `u_fade = trailFade(settings.look.trailLength)`; then swaps `trail` / `trailNext`.
+One `trail.frag` pass: `shown` + old `trail` → `trailNext`, with `u_fade = trailFade(settings.look.trailLength)`; then swaps `trail` / `trailNext`.
+
+**`brushPass(program: Program, extraInputs: Record<string, WebGLTexture>, setUniforms: () => void): void`**
+Runs a brush shader (`paint.frag` or `stamp.frag`) with `u_state` = `current` into `next` and swaps, then the same pass on `shown` / `shownNext`, so strokes show at once even with smoothing on (and while paused). `setUniforms` must give the same values both times, so callers pick random values before calling.
 
 **`paint(from: [number, number], to: [number, number], alive: boolean): void`**
-Applies the brush along a stroke between two cell centres. If the rule's brush is a **stamp** and we're drawing (not erasing), hands over to `stampAlong()`. Otherwise one `paint.frag` pass with radius `brushSize / 2`, value 1 (draw) or 0 (erase), the noise flag for noise brushes, and a random seed. When erasing, a second `paint.frag` pass sets the trail to 0 under the brush too.
+Applies the brush along a stroke between two cell centres. If the rule's brush is a **stamp** and we're drawing (not erasing), hands over to `stampAlong()`. Otherwise one `brushPass` of `paint.frag` with radius `brushSize / 2`, value 1 (draw) or 0 (erase), the noise flag for noise brushes, and a random seed (picked once). When erasing, a second `paint.frag` pass sets the trail to 0 under the brush too.
 
 **`patternTexture(pattern: number[][]): WebGLTexture`**
 Returns the GPU texture for a stamp pattern (rows of values), uploading it as R32F on first use.
 
 **`stampAlong(from, to, pattern): void`**
-Stamp brush. On mouse-down (`from` equals `to`) it always stamps; while dragging, only once the mouse is at least 1.2 pattern-widths from `lastStamp`. Each stamp is one `stamp.frag` pass centred on `to` with a random rotation (0–3 quarter turns).
+Stamp brush. On mouse-down (`from` equals `to`) it always stamps; while dragging, only once the mouse is at least 1.2 pattern-widths from `lastStamp`. Each stamp is one `brushPass` of `stamp.frag` centred on `to` with a random rotation (0–3 quarter turns, picked once).
 
 **`updateGlow(): void`**
-Two `blur.frag` passes at grid size with `u_sigma = settings.look.glowSize`: horizontal (`u_a` = state, `u_b` = trail) into `glowTmp`, then vertical (both inputs `glowTmp`) into `glow`.
+Two `blur.frag` passes at grid size with `u_sigma = settings.look.glowSize`: horizontal (`u_a` = `shown`, `u_b` = trail) into `glowTmp`, then vertical (both inputs `glowTmp`) into `glow`.
 
 **`draw(): void`**
-Calls `updateGlow()` if `settings.look.glow > 0`, then draws with `display.frag`. Texture inputs: the state, the trail, the current palette's lookup texture and the glow; `u_glow` is the glow strength. It passes in device pixels: the on-screen cell size (`cellSize() × zoom`), the gap (only if `rule.showGaps`; 1/12 of a cell; none under 6 px), the pan offset, the canvas height, and the brush preview (centre, and radius: half the pattern size for stamps, else half the brush size). Clears `needsDraw`.
+Calls `updateGlow()` if `settings.look.glow > 0`, then draws with `display.frag`. Texture inputs: the smoothed picture `shown`, the trail, the current palette's lookup texture and the glow; `u_glow` is the glow strength. It passes in device pixels: the on-screen cell size (`cellSize() × zoom`), the gap (only if `rule.showGaps`; 1/12 of a cell; none under 6 px), the pan offset, the canvas height, and the brush preview (centre, and radius: half the pattern size for stamps, else half the brush size). Clears `needsDraw`.
 
 **`frame(now: number): void`**
 The render loop body, called before each screen refresh (`requestAnimationFrame`). Adds elapsed time (or discards it while paused), runs as many `simulateStep()`s as fit (at most 5), draws if anything changed, schedules itself again.
@@ -151,6 +160,21 @@ The render loop body, called before each screen refresh (`requestAnimationFrame`
 **`safely(action: () => void): void`**
 Runs `action` only if the GPU context is alive, and shows any error on the page. Wraps every user-triggered GPU action.
 
+**`currentSnapshot(): Snapshot`**
+The current settings for a link or preset: `rule.id`, speed, brush size, a copy of `settings.look`, and `rule.getSettings()`. Not the cells.
+
+**`applySnapshot(s: Snapshot): string[]`**
+Finds the rule (note and stop if unknown), calls its `setSettings(s.ruleSettings)` first (may change the grid size), then `switchRule(s.rule)` (fresh grid, defaults), then sets speed, brush size and look from the snapshot. Returns the notes about skipped values.
+
+**`loadHash(hash: string): string[] | null`**
+`decodeSnapshot(hash, rule ids, rule defaults)`; `null` if the text holds no settings. Otherwise applies it with `applySnapshot` inside `safely` and returns all notes (decode + apply). Used at startup, on `hashchange`, and by the panel's Load selected.
+
+**`reportProblems(what: string, problems: string[] | null): void`**
+If there are notes, shows them as a bulleted toast for 8 seconds.
+
+**`screenshot(): void`**
+Hides the brush preview, `draw()`s, then `canvas.toBlob()` in the same task (a WebGL canvas only keeps its picture until it is shown). Downloads the PNG through a temporary `<a download>` named `<rule id>-YYYY-MM-DD_HH-MM-SS.png` in local time, frees the blob URL 5 s later, and shows a toast. Restores the brush preview on the next frame.
+
 ### Event listeners and wiring (top level)
 
 | Code | What it does |
@@ -160,8 +184,10 @@ Runs `action` only if the GPU context is alive, and shows any error on the page.
 | `window` `resize` | `safely(onWindowResize)`. |
 | `start()` | Starts the app. |
 | `setupInput(canvas, view, {...})` | Connects the mouse. Callbacks: `cellSize`, `gridSize`, `paint` (→ `paint()`), `hover` (sets `brushCell`), `viewChanged` (sets `needsDraw`). |
-| `createUI(settings, view, stats, RULES, ruleHost, {...})` | Builds the panel. Actions: `setRule` (→ `switchRule`), `stepOnce`, `randomize` / `clear` (→ `loadCells` with the rule's random / empty cells), `resetView`, `setZoom` (zoom around the screen centre), `redraw` (sets `needsDraw`; used by the Look controls). |
-| `if (params.has('test'))` | Runs `runGpuTest()` and shows the PASS/FAIL box. |
+| `reportProblems('Link', loadHash(location.hash))` | Applies settings from the link the page was opened with, before the panel is built (so the panel shows them). |
+| `createUI(settings, view, stats, RULES, ruleHost, {...})` | Builds the panel; the result is kept in `ui`. Actions: `setRule` (→ `switchRule`), `stepOnce`, `randomize` / `clear` (→ `loadCells` with the rule's random / empty cells), `resetView`, `setZoom` (zoom around the screen centre), `redraw` (sets `needsDraw`; used by the Look controls), `currentHash` (→ `encodeSnapshot(currentSnapshot())`), `loadHash`, `screenshot`. |
+| `window` `hashchange` | A different link pasted into the same tab: `loadHash`, `ui.refresh()`, and a toast (problems, or "Loaded the settings from the link."). |
+| `if (params.has('test'))` | Runs `runGpuTest(RULES)` and shows the PASS/FAIL box. |
 
 ---
 
@@ -296,7 +322,7 @@ Registers all mouse listeners on the canvas. Inside it:
 
 ## `src/ui.ts`
 
-**Role:** everything the user sees besides the grid: the lil-gui panel (including the Rule dropdown and one folder per rule), keyboard shortcuts, the help card, the Paused badge, and the UI scale.
+**Role:** everything the user sees besides the grid: the lil-gui panel (including the Rule dropdown and one folder per rule), keyboard shortcuts, the help card, the Paused badge, toasts, the Presets & sharing folder, and the UI scale.
 
 ### `interface Settings`
 `{ ruleId, paused, stepsPerSecond, brushSize, look }`: edited directly by the panel (see `main.ts`). `look` is a `Look` (see `look.ts`).
@@ -305,7 +331,13 @@ Registers all mouse listeners on the canvas. Inside it:
 `{ generation }`: read-only numbers shown in the panel.
 
 ### `interface UIActions`
-Functions the panel calls in `main.ts`: `setRule(id): boolean` (false = switch failed), `stepOnce()`, `randomize()`, `clear()`, `resetView()`, `setZoom(zoom)`, `redraw()` (a look setting changed; draw again even while paused).
+Functions the panel calls in `main.ts`: `setRule(id): boolean` (false = switch failed), `stepOnce()`, `randomize()`, `clear()`, `resetView()`, `setZoom(zoom)`, `redraw()` (a look setting changed; draw again even while paused), `currentHash(): string` (the settings as link text), `loadHash(hash): string[] | null` (apply link text; notes about skipped values), `screenshot()`.
+
+### `interface UIHandle`
+What `createUI` returns: `{ refresh() }`, which re-syncs the remembered rule and every control after settings changed outside the panel.
+
+### `showToast(text: string, ms = 3000): void`
+Shows `text` in the `.toast` element at the bottom centre (created on first use, `role="status"`), and hides it after `ms` milliseconds. A new toast replaces the old one. Used by `ui.ts` and `main.ts`.
 
 ### Constants
 `HELP_HIDDEN_KEY = 'nca.helpHidden'` and `TEXT_SIZE_KEY = 'nca.textSize'`: the `localStorage` keys that remember whether the help card is hidden and the Text size setting.
@@ -313,27 +345,72 @@ Functions the panel calls in `main.ts`: `setRule(id): boolean` (false = switch f
 ### `applyUiScale(textSize: number): void`
 Sets the CSS variable `--ui-scale` on the page to (auto scale × `textSize`). The auto scale is `min(window width / 1500, window height / 850)`, limited to 1–3, so bigger or higher-resolution screens get a bigger UI. `style.css` multiplies every UI size by it.
 
-### `createUI(settings, view, stats, rules, ruleHost, actions): void`
+### `createUI(settings, view, stats, rules, ruleHost, actions): UIHandle`
 Builds the whole UI. `rules` is the list of rules (for the dropdown and folders); `ruleHost` is passed to each rule's `addControls`. Inside it:
 
 | Piece | What it does |
 |---|---|
 | `uiPrefs` | `{ textSize }`, loaded from `localStorage` (default 1). It's re-applied on window resize. |
 | badge | The `PAUSED` element at the top centre. |
-| help card | The HTML card: rule title and description, mouse and key controls (including `P`), a tip that mentions the Look folder. The rule parts are filled in by `applyRule()`. |
+| help card | The HTML card: rule title and description, mouse and key controls (including `P` and `S`), a tip that mentions the Look and Presets & sharing folders. The rule parts are filled in by `applyRule()`. |
 | `setHelpVisible(visible)` | Shows or hides the help card and remembers the choice. |
 | `buttons` | The functions behind the panel buttons and shortcuts: `pause`, `step` (only while paused), `randomize`, `clear`, `resetView`, `help`, `nextPalette` (next entry of `PALETTE_NAMES`, wrapping; updates the dropdown and redraws). |
 | Rule dropdown | `{name: id}` options from `rules`. On change: calls `actions.setRule`; if that fails, restores the previous choice. Then `applyRule()`. |
-| Simulation folder | Pause/Resume, Step once, Speed (1–120), Generation (read-only, live). |
+| Simulation folder | Pause/Resume, Step once, Speed (`SPEED_RANGE`, 1–120), Generation (read-only, live). |
 | Grid folder | Randomize, Clear. |
 | Rule folders | One per rule (`"<name> settings"`), filled by `rule.addControls(folder, ruleHost)`; kept in `ruleFolders`. |
-| Brush folder | Size (1–60 cells). |
-| Look folder | Palette `[P]` dropdown (`paletteControl`), Trail length (0–60 steps), Glow strength (0–2), Glow size (0.5–10 cells). Bound to `settings.look` with `.listen()` (so they follow rule switches and Neural presets); each calls `actions.redraw()` on change. |
+| Brush folder | Size (`BRUSH_RANGE`, 1–60 cells). |
+| Look folder | Palette `[P]` dropdown (`paletteControl`), Trail length (0–60 steps), Glow strength (0–2), Glow size (0.5–10 cells), Smoothing (0–0.95); ranges from `LOOK_RANGES`. Bound to `settings.look` with `.listen()` (so they follow rule switches and Neural presets); each calls `actions.redraw()` on change. |
+| Presets & sharing folder | `presetUi = { name, selected }`. Name (text), Save current settings (`savePreset(name, actions.currentHash())`, replaces a same-named one), My presets dropdown (`presetList`, rebuilt by `updatePresetList()` with lil-gui's `.options()`), Load selected (`loadAndReport`), Delete selected (`deletePreset`), Copy share link (page address + `#` + `actions.currentHash()` to the clipboard; `prompt()` fallback if the clipboard is refused), Screenshot `[S]`. Each gives feedback with a toast. |
+| `loadAndReport(hash, label)` | `actions.loadHash(hash)`, `refresh()`, then a toast: "Loaded …" or the list of skipped values. |
 | View folder | Zoom (1–32, a get/set proxy over `view.zoom`), Reset view, Text size (0.6–2, saved). |
+| `refresh()` | Sets `activeRuleId = settings.ruleId` (so a failed later switch reverts to the right rule), then `applyRule()`. Returned to `main.ts`. |
 | `applyRule()` | Calls `setActive?.(isActive)` on every rule, shows only the active rule's folder, fills the help card's title, description and left-drag text from the rule, and refreshes every control's display (speed, brush size and look change on switch). |
 | `togglePause()` | Flips `settings.paused` and calls `refreshPaused()`. |
 | `refreshPaused()` | Updates the pause button label, enables Step once only while paused, and shows or hides the badge. |
-| `keydown` listener | Space, N, R, C, 0, P, H map to the `buttons` functions. Ignored while Ctrl/Alt/Cmd is held, while typing in a panel field, or while a dropdown has focus; unfocuses panel buttons first so Space doesn't trigger twice. |
+| `keydown` listener | Space, N, R, C, 0, P, S, H map to the `buttons` functions (S → Screenshot). Ignored while Ctrl/Alt/Cmd is held, while typing in a panel field, or while a dropdown has focus; unfocuses panel buttons first so Space doesn't trigger twice. |
+
+---
+
+## `src/share.ts`
+
+**Role:** settings ↔ share-link text, and saved presets in `localStorage`. No GPU code.
+
+### `interface Snapshot`
+`{ rule: string, stepsPerSecond: number, brushSize: number, look: Look, ruleSettings: Record<string, string> }`: everything a link carries (not the cells).
+
+### `SPEED_RANGE = [1, 120]`, `BRUSH_RANGE = [1, 60]`
+The slider ranges for speed and brush size; link values are clamped to them. (The Look ranges are `LOOK_RANGES` in `look.ts`.)
+
+### `GENERAL_KEYS` *(internal)*
+`rule, speed, brush, palette, trail, glow, glowSize, smooth`: the keys that aren't a rule's own. Rule keys must not reuse them.
+
+### `encodeSnapshot(s: Snapshot): string`
+The text after `#`: the general keys, then `s.ruleSettings`, written with `URLSearchParams` (which escapes `& # = %`, line breaks, etc.), with `+` replaced by `%20` for spaces.
+
+### `readClamped(params, key, [lo, hi], fallback, problems): number` *(internal)*
+The value of `key` as a number clamped to lo..hi; `fallback` if missing; `fallback` plus a note if it isn't a number.
+
+### `decodeSnapshot(hash, knownRules, defaultsFor): { snapshot, problems } | null`
+Reads link text (a leading `#` is ignored). `null` if there's no `rule` key. An unknown rule gives the first rule's defaults plus a note. Otherwise: general settings start from `defaultsFor(rule)` and are read with `readClamped` (an unknown palette is skipped with a note); every other key goes into `ruleSettings` as text, for the rule's own `setSettings`.
+
+### `emptyFor(rule, defaultsFor): Snapshot` *(internal)*
+A snapshot holding only a rule's defaults.
+
+### `interface SavedPreset`
+`{ name: string, hash: string }`: a saved preset is a name plus link text.
+
+### `PRESETS_KEY = 'nca.presets'` *(internal)*
+The `localStorage` key; the value is a JSON list of `SavedPreset`.
+
+### `loadSavedPresets(): SavedPreset[]`
+The saved list, oldest first. Broken or unexpected data gives an empty list (or skips bad entries).
+
+### `savePreset(name, hash): SavedPreset[]`
+Removes any preset with the same name, appends the new one, saves, returns the list.
+
+### `deletePreset(name): SavedPreset[]`
+Removes the named preset, saves, returns the list.
 
 ---
 
@@ -345,7 +422,7 @@ Builds the whole UI. `rules` is the list of rules (for the dropdown and folders)
 What left-drag paints: `{ kind: 'solid' }` (cells become 1), `{ kind: 'noise' }` (random values) or `{ kind: 'stamp', pattern }` (places a square pattern of values, randomly rotated). Right-drag always erases.
 
 ### `interface RuleHost`
-What a rule's panel controls can ask the app to do: `regrid()` (grid size setting changed; rebuild keeping the cells), `loadCells(make)` (replace every cell with `make(width, height)`) and `setLook(look)` (change palette, trails and glow).
+What a rule's panel controls can ask the app to do: `regrid()` (grid size setting changed; rebuild keeping the cells), `loadCells(make)` (replace every cell with `make(width, height)`) and `setLook(look)` (change palette, trails, glow and smoothing).
 
 ### `interface Rule`
 
@@ -365,6 +442,11 @@ What a rule's panel controls can ask the app to do: `regrid()` (grid size settin
 | `step(gl, from, to)` | One simulation step. |
 | `addControls(folder, host)` | Add the rule's controls to its panel folder. |
 | `setActive?(active)` | Optional. Called by `ui.ts` with `true` for the rule that just became active and `false` for the others. Used by Neural to show/hide its editor card. |
+| `getSettings()` | The rule's own settings as short text keys (`Record<string, string>`), for share links and presets. Keys must not clash with `share.ts`'s general keys. |
+| `setSettings(values)` | Applies such keys (any may be missing; unknown keys are ignored). Out-of-range numbers are clamped; values it can't use are skipped. Returns notes about what was skipped. Called **before** switching to the rule. |
+
+### `readNumber(values, key, lo, hi, problems): number | undefined`
+Helper for `setSettings`: `undefined` if `key` is missing; `undefined` plus a note in `problems` if the value isn't a number; otherwise the number clamped to lo..hi.
 
 ### `tip(controller, text): Controller`
 Adds a hover tooltip (HTML `title`) to a lil-gui control and returns it, so calls can be chained. Used by `ui.ts` and the rules.
@@ -378,6 +460,7 @@ Adds a hover tooltip (HTML `title`) to a lil-gui control and returns it, so call
 | Name | What it is |
 |---|---|
 | `settings` | `{ cellSize: 24 }`: CSS px per cell. |
+| `CELL_SIZE_RANGE` | `[1, 64]`: the slider's range, also used to clamp link values. |
 | `gl`, `program` | The context and the compiled `life.frag`. |
 | `lifeRule` | The `Rule` object. |
 
@@ -389,8 +472,9 @@ Adds a hover tooltip (HTML `title`) to a lil-gui control and returns it, so call
 - `makeCells`: `createGrid` + `randomize` (30%) from `cpuLife.ts`, ×255.
 - `step`: one `life.frag` pass.
 - `brush`: solid.
-- Defaults: 10 steps/s, brush 3, look Classic with no trails or glow (glow size 1.5); gaps on; `fixedGrid` false.
+- Defaults: 10 steps/s, brush 3, look Classic with no trails, glow or smoothing (glow size 1.5); gaps on; `fixedGrid` false.
 - `addControls`: the Cell size slider (1–64, calls `host.regrid()`).
+- `getSettings` / `setSettings`: key `cell` (the cell size, rounded and clamped).
 
 ---
 
@@ -404,6 +488,8 @@ Adds a hover tooltip (HTML `title`) to a lil-gui control and returns it, so call
 | `grid` | `{ width: 256 }`: cells across. |
 | `brushSetting` | `{ type: 'creature' \| 'noise' }`: the Brush type dropdown. |
 | `GRID_WIDTHS` | `[128, 192, 256, 384, 512]`: the Grid width choices. |
+| `RANGES` | Slider ranges for R (3–30), μ (0.01–0.5), σ (0.001–0.1), dt (0.01–1); also used to clamp link values. |
+| `nearest(options, v)` | The entry of `options` closest to `v` (a link's grid width snaps to a valid choice). |
 | `ORBIUM_PARAMS`, `ORBIUM` | Orbium's settings and its 20×20 pattern (values 0–1, from Bert Chan's Lenia). |
 | `gl`, `program` | The context and the compiled `lenia.frag`. |
 | `spec`, `specError` | The float format found at `init`, or `null` plus the reason. |
@@ -435,8 +521,9 @@ An empty grid with a few Orbiums (about one per 80×80 cells, 1–12) at random 
 - `makeCells`: random patches or empty.
 - `step`: `ensureKernel()`, then one `lenia.frag` pass with the kernel, R, μ, σ, dt.
 - `brush`: Orbium stamp or noise, from `brushSetting`.
-- Defaults: 30 steps/s, brush 16, look Lenia palette, no trails, glow 0.6 with size 4; no gaps; `fixedGrid` true.
+- Defaults: 30 steps/s, brush 16, look Lenia palette, no trails, glow 0.6 with size 4, no smoothing; no gaps; `fixedGrid` true.
 - `addControls`: Grid width dropdown (→ `regrid`), Kernel radius, Growth centre, Growth width, Time step, Brush type, and **Load Orbium**. Load Orbium resets the sliders to Orbium's values, refreshes their display, and `loadCells(placeOrbiums)`.
+- `getSettings` / `setSettings`: keys `grid` (snapped to the nearest `GRID_WIDTHS` entry), `R` (rounded), `mu`, `sigma`, `dt` (clamped to `RANGES`), `lbrush` (`creature` or `noise`).
 
 ---
 
@@ -446,13 +533,14 @@ An empty grid with a few Orbiums (about one per 80×80 cells, 1–12) at random 
 
 | Name | What it is |
 |---|---|
-| `interface NeuralPreset` | `{ name, weights: number[9], activation: string, look: Look, start: 'noise' \| 'binary' }`. `start` says how Randomize fills the grid. |
-| `look(palette, glow = 0, glowSize = 2, trailLength = 0): Look` *(internal)* | Shorthand for writing a preset's look. |
+| `interface NeuralPreset` | `{ name, weights: number[9], activation: string, look: Look, start: StartPattern }`. `start` says how Randomize fills the grid. |
+| `type StartPattern` (exported) | `'noise'` (random values 0..1) or `'binary'` (30% exactly 1, the rest 0). |
+| `look(palette, glow = 0, glowSize = 2, smoothing = 0, trailLength = 0): Look` *(internal)* | Shorthand for writing a preset's look. Smoothing per preset: Worms 0.85, Waves/Stars 0.6, Mitosis/Slime 0.5, Pathways 0.3, Game of Life 0. |
 | `NEURAL_PRESETS` (exported) | Worms, Mitosis, Slime mould, Waves, Stars, Pathways, Game of Life. Also used by the test. |
 | `DEFAULT_PRESET` | Worms. |
 | `GRID_WIDTHS`, `grid` | Grid width options `[256, 384, 512, 768, 1024]`; the setting `{ width: 512 }`. |
-| `state: EditorState` | `{ weights, code }`, shared with the editor. `step()` reads `state.weights` every step. |
-| `preset` | The preset loaded last (for `defaults.look`, Randomize's start pattern, the dropdown). |
+| `state: EditorState` | `{ weights, code, start }`, shared with the editor. `step()` reads `state.weights` every step. |
+| `preset` | The preset loaded last (for `defaults.look` and the dropdown). |
 | `workingCode` | The last activation code that compiled; rebuilt after a context loss. |
 | `gl`, `vertexSource`, `program`, `spec`, `specError`, `editor` | The context, the vertex shader source, the running program (or null), the float format (or the reason there isn't one), and the editor card. |
 
@@ -466,7 +554,7 @@ Turns each `ERROR: 0:N: message` line of the driver log into `Line N: message` p
 Builds a new `Program` from `buildNeuralSource(code)`. On success: deletes the old program, uses the new one, remembers `workingCode`, returns `null`. On failure: keeps the old program and returns the error text (via `describeCompileError` when the error has a log).
 
 **`randomCells(width, height): Float32Array`** *(internal)*
-RGBA float grid: random 0..1 in red, or 0/1 cells (30% alive) if `preset.start` is `'binary'`.
+RGBA float grid: random 0..1 in red, or 0/1 cells (30% alive) if `state.start` is `'binary'`.
 
 **`randomWeights(symmetric): number[]`** *(internal)*
 Nine random weights in −1..1 (3 decimals). Symmetric: one value for the four corners, one for the four edges, one for the centre.
@@ -478,8 +566,10 @@ Nine random weights in −1..1 (3 decimals). Symmetric: one value for the four c
 - `makeCells`: `randomCells` or empty.
 - `step`: one pass of `program` with `u_weights = state.weights` (does nothing if there's no program).
 - `brush`: solid. No gaps; `fixedGrid` true.
-- `addControls(folder, host)`: defines `loadPreset(name)` (sets `preset`, weights and code, compiles, `host.setLook`, `host.loadCells(randomCells)`, `editor.refresh()`), creates the editor card with `createEditor`, and adds Grid width (→ `regrid`) and Show / hide editor `[E]`.
+- `addControls(folder, host)`: defines `loadPreset(name)` (sets `preset`, weights, code and `state.start`, compiles, `host.setLook`, `host.loadCells(randomCells)`, `editor.refresh()`), creates the editor card with `createEditor`, and adds Grid width (→ `regrid`) and Show / hide editor `[E]`.
 - `setActive(active)`: `editor.setActive(active)`.
+- `getSettings()`: `grid`, `w` (the 9 weights joined by commas), `code` (`workingCode`: what is actually running, not a half-typed edit), `start`, `preset` (the name, for the dropdown and the look on a later rule switch).
+- `setSettings(values)`: `grid` snaps to the nearest `GRID_WIDTHS` entry; `w` must be 9 finite numbers; `start` must be `noise` or `binary`; `code` is compiled with `compile()` and, if it fails, the previous code keeps running and the note gives the first error line. Then `editor.refresh()`.
 
 ---
 
@@ -488,7 +578,7 @@ Nine random weights in −1..1 (3 decimals). Symmetric: one value for the four c
 **Role:** the Neural rule editor card (HTML). It edits the shared `EditorState` and calls the functions in `EditorOptions`; it never touches the GPU.
 
 ### `interface EditorState`
-`{ weights: number[], code: string }`: the 9 weights (row by row from the top-left; index 4 = the cell itself) and the activation body as typed.
+`{ weights: number[], code: string, start: StartPattern }`: the 9 weights (row by row from the top-left; index 4 = the cell itself), the activation body as typed, and how Randomize fills the grid.
 
 ### `interface EditorOptions`
 `{ state, presetNames, currentPreset(), compile(code) → string | null, loadPreset(name), randomizeWeights(symmetric), randomizeGrid() }`.
@@ -513,11 +603,12 @@ Builds the card and returns its controls. Inside it:
 | `compileNow()` | Cancels the timer, copies the textarea into `state.code`, calls `opts.compile`, shows the result. |
 | textarea `input` | Shows "Typing…" and restarts the 500 ms timer that calls `compileNow` (debounce). |
 | textarea `keydown` | Ctrl/Cmd+Enter → `compileNow`; Tab → insert two spaces. |
+| Start `<select>` (`startSelect`) | "Random values (0 to 1)" / "0 and 1 cells"; on change sets `state.start` (used by the next Randomize). |
 | Buttons | Randomize weights (`opts.randomizeWeights(symmetric checkbox)`), Apply (`compileNow`), Randomize grid (`opts.randomizeGrid`), × (`toggle`). |
 | `updateVisible()` | Card visible only if the rule is active and not closed by the user. |
 | `toggle()` | Flips "closed by user", saves it in `localStorage`, updates visibility. |
 | window `keydown` | `E` toggles the card while Neural is active (not while typing, not with Ctrl/Alt/Cmd, not on a dropdown). |
-| `refresh()` | Copies `state` into the inputs, sets the preset dropdown to `opts.currentPreset()`, recompiles and shows the status. |
+| `refresh()` | Copies `state` into the inputs (weights, code, Start), sets the preset dropdown to `opts.currentPreset()`, recompiles and shows the status. |
 
 ---
 
@@ -526,7 +617,10 @@ Builds the card and returns its controls. Inside it:
 **Role:** the look settings and their data: colour palettes, building palette lookup tables, and the trail fade maths. No GPU code; `main.ts` uploads what it builds.
 
 ### `interface Look`
-`{ palette: string, trailLength: number, glow: number, glowSize: number }`: the Look folder's settings. `palette` is a key of `PALETTES`; `trailLength` is in steps (0 = off); `glow` is the strength (0 = off); `glowSize` is the blur width (sigma) in cells.
+`{ palette: string, trailLength: number, glow: number, glowSize: number, smoothing: number }`: the Look folder's settings. `palette` is a key of `PALETTES`; `trailLength` is in steps (0 = off); `glow` is the strength (0 = off); `glowSize` is the blur width (sigma) in cells; `smoothing` is how much of the old picture is kept each step (0 = off, the exact cells).
+
+### `LOOK_RANGES`
+`{ trailLength: [0, 60], glow: [0, 2], glowSize: [0.5, 10], smoothing: [0, 0.95] }`: the Look sliders' ranges, also used to clamp values from links.
 
 ### `PALETTES: Record<string, Stop[]>`
 The palettes by name, in dropdown order: Classic, Fire, Ocean, Viridis, Neon, Lenia. Each is a list of stops `[position 0..1, '#rrggbb']`, sorted by position. Position 0 is the background colour.
@@ -598,7 +692,7 @@ For every cell: `x` = the 3×3 neighbourhood times `weights` (index `(dy + 1) * 
 
 ## `src/gpuTest.ts`
 
-**Role:** the dev-only check at `?test=1`. It proves each GPU rule matches its CPU reference.
+**Role:** the dev-only check at `?test=1`. It proves each GPU rule matches its CPU reference, and that share links keep settings intact.
 
 ### `interface TestResult`
 `{ pass: boolean, message: string }`.
@@ -622,8 +716,11 @@ Gets a float format, then for two presets compiles `buildNeuralSource(preset.act
 
 Reports the first mismatch (preset, step, cell) or one summary line.
 
-### `runGpuTest(): TestResult`
-Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs `testLife`, `testLenia` and `testNeural`, and returns PASS only if all pass, with one message line per rule. It always frees the context (`finally`).
+### `testShare(rules: Rule[]): TestResult` *(internal)*
+No GPU. For every rule's current settings (with its defaults for speed, brush and look), plus a Neural snapshot whose `code` contains `& # = + %`, spaces, line breaks and accented letters: `encodeSnapshot` then `decodeSnapshot` must give back an identical snapshot with no problems. Reports the first difference (before and after, as JSON).
+
+### `runGpuTest(rules: Rule[]): TestResult`
+Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs `testLife`, `testLenia`, `testNeural` and `testShare(rules)`, and returns PASS only if all pass, with one message line per check. It always frees the context (`finally`).
 
 ---
 
@@ -641,6 +738,7 @@ Creates its own hidden canvas and WebGL context and a `copy.frag` program, runs 
 | `.help-card` and its `h2`, `p`, `table`, `td`, `kbd`, `.help-tip` | The help card layout. |
 | `.help-close` | The × button. |
 | `.editor-card` and its parts (`h2`, `h3`, `kbd`, `code`, `.editor-hint`, `.editor-row`, inputs and buttons, `.editor-weights`, `.editor-centre`, `.editor-code-line`, `.editor-code`, `.editor-status` `.ok` / `.error`) | The Neural rule editor: top-left card, 360 px × `--ui-scale`, scrolls if taller than the window; 3-column weight grid; monospace code box; green/red status line. |
+| `.toast` | The short message from `showToast`: bottom centre, dark card, keeps line breaks (`pre-wrap`), clicks pass through. |
 | `.error-box` | Red error message, top of the page. |
 | `.test-box`, `.pass`, `.fail` | The `?test=1` result: green or red. |
 
@@ -673,7 +771,7 @@ Output: `outState` (new value in `.r`).
 
 ### `display.frag`: drawing to the screen
 Uniforms:
-- `u_state`: the grid;
+- `u_state`: the grid as shown (the smoothed picture `shown`);
 - `u_trail`: the fading trails (red channel), grid size;
 - `u_palette`: the 256×1 colour lookup texture;
 - `u_glowTex`: the blurred brightness, grid size, LINEAR filtered;
@@ -746,6 +844,11 @@ Output: `outGlow` (the blurred brightness in `.rgb`).
 
 - **`float brightness(ivec2 p, ivec2 size)`**: `max(u_a, u_b)` at `p`, wrapped around the edges.
 - **`main()`**: weighted average of the cells from −radius to +radius along `u_dir`, with weights `exp(-i² / 2σ²)`, divided by the total weight. `radius = min(ceil(2σ), 24)`.
+
+### `smooth.frag`: the smoothed picture
+Uniforms: `u_state` (the new cells), `u_shown` (the old smoothed picture), `u_amount` (= 1 − Smoothing). Output: `outShown`.
+
+- **`main()`**: `mix(texelFetch(u_shown, cell), texelFetch(u_state, cell), u_amount)`, all four channels. With `u_amount` = 1 it is a plain copy.
 
 ### `neural.frag`: the Neural rule (template)
 Uniforms:

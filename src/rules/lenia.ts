@@ -5,7 +5,7 @@
 import { buildKernel, type LeniaParams } from '../cpuLenia';
 import { GLError, Program, createTexture, floatStateSpec, r32fSpec, runPass, type TextureSpec } from '../gl';
 import leniaSource from '../shaders/lenia.frag?raw';
-import { tip, type Rule } from './rule';
+import { readNumber, tip, type Rule } from './rule';
 
 /** The rule's settings, edited by the panel sliders. Starts at Orbium's values. */
 const params: LeniaParams = { radius: 13, mu: 0.15, sigma: 0.015, dt: 0.1 };
@@ -14,6 +14,12 @@ const grid = { width: 256 }; // cells across; the height follows the window's sh
 const brushSetting = { type: 'creature' as 'creature' | 'noise' };
 
 const GRID_WIDTHS = [128, 192, 256, 384, 512];
+// Slider ranges, shared by the panel and by setSettings (which clamps link values into them).
+const RANGES = { radius: [3, 30], mu: [0.01, 0.5], sigma: [0.001, 0.1], dt: [0.01, 1] } as const;
+
+/** The allowed value closest to `v` (e.g. a grid width from a link). */
+const nearest = (options: number[], v: number) =>
+  options.reduce((best, o) => (Math.abs(o - v) < Math.abs(best - v) ? o : best));
 
 // Orbium, the classic Lenia glider, found by Bert Chan (values 0..1, 20 x 20).
 // It needs R = 13, mu = 0.15, sigma = 0.015, dt = 0.1.
@@ -127,7 +133,7 @@ export const leniaRule: Rule = {
   defaults: {
     stepsPerSecond: 30,
     brushSize: 16,
-    look: { palette: 'Lenia', trailLength: 0, glow: 0.6, glowSize: 4 },
+    look: { palette: 'Lenia', trailLength: 0, glow: 0.6, glowSize: 4, smoothing: 0 },
   },
   showGaps: false,
   fixedGrid: true,
@@ -179,19 +185,19 @@ export const leniaRule: Rule = {
       'How many cells across. The grid is stretched to fill the screen. Bigger = more room, but slower.',
     );
     tip(
-      folder.add(params, 'radius', 3, 30, 1).name('Kernel radius'),
+      folder.add(params, 'radius', ...RANGES.radius, 1).name('Kernel radius'),
       'How far each cell looks, in cells (R). Creatures scale with it. Larger is slower.',
     );
     tip(
-      folder.add(params, 'mu', 0.01, 0.5, 0.001).name('Growth centre (μ)').decimals(3),
+      folder.add(params, 'mu', ...RANGES.mu, 0.001).name('Growth centre (μ)').decimals(3),
       'The neighbourhood average at which a cell grows the most. Lower = cells grow more easily.',
     );
     tip(
-      folder.add(params, 'sigma', 0.001, 0.1, 0.001).name('Growth width (σ)').decimals(3),
+      folder.add(params, 'sigma', ...RANGES.sigma, 0.001).name('Growth width (σ)').decimals(3),
       'How far from the growth centre cells still grow. Wider = more spreading; narrower = more dying out.',
     );
     tip(
-      folder.add(params, 'dt', 0.01, 1, 0.01).name('Time step (dt)').decimals(2),
+      folder.add(params, 'dt', ...RANGES.dt, 0.01).name('Time step (dt)').decimals(2),
       'How much a cell changes per step. Smaller = smoother but slower motion.',
     );
     tip(
@@ -211,5 +217,31 @@ export const leniaRule: Rule = {
       folder.add(presets, 'orbium').name('Load Orbium'),
       "Reset the sliders to Orbium's values and place a few Orbium creatures. They glide slowly across the screen.",
     );
+  },
+
+  // Share links / presets, e.g. "grid=256&R=13&mu=0.15&sigma=0.015&dt=0.1&lbrush=creature".
+  getSettings: () => ({
+    grid: String(grid.width),
+    R: String(params.radius),
+    mu: String(params.mu),
+    sigma: String(params.sigma),
+    dt: String(params.dt),
+    lbrush: brushSetting.type,
+  }),
+
+  setSettings(values) {
+    const problems: string[] = [];
+    const width = readNumber(values, 'grid', 1, 100000, problems);
+    if (width !== undefined) grid.width = nearest(GRID_WIDTHS, width);
+    const radius = readNumber(values, 'R', ...RANGES.radius, problems);
+    if (radius !== undefined) params.radius = Math.round(radius);
+    params.mu = readNumber(values, 'mu', ...RANGES.mu, problems) ?? params.mu;
+    params.sigma = readNumber(values, 'sigma', ...RANGES.sigma, problems) ?? params.sigma;
+    params.dt = readNumber(values, 'dt', ...RANGES.dt, problems) ?? params.dt;
+    if ('lbrush' in values) {
+      if (values.lbrush === 'creature' || values.lbrush === 'noise') brushSetting.type = values.lbrush;
+      else problems.push(`lbrush: "${values.lbrush}" is not creature or noise`);
+    }
+    return problems;
   },
 };

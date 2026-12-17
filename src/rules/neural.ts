@@ -11,7 +11,7 @@ import { createEditor, type Editor, type EditorState } from '../editor';
 import { GLError, Program, floatStateSpec, runPass, type TextureSpec } from '../gl';
 import type { Look } from '../look';
 import neuralTemplate from '../shaders/neural.frag?raw';
-import { tip, type Rule } from './rule';
+import { readNumber, tip, type Rule } from './rule';
 
 export interface NeuralPreset {
   name: string;
@@ -19,14 +19,17 @@ export interface NeuralPreset {
   activation: string; // body of `float activation(float x) { ... }`
   look: Look;
   /** How Randomize fills the grid: random values 0..1, or 0/1 cells (Game of Life). */
-  start: 'noise' | 'binary';
+  start: StartPattern;
 }
 
-const look = (palette: string, glow = 0, glowSize = 2, trailLength = 0): Look => ({
+export type StartPattern = 'noise' | 'binary';
+
+const look = (palette: string, glow = 0, glowSize = 2, smoothing = 0, trailLength = 0): Look => ({
   palette,
   trailLength,
   glow,
   glowSize,
+  smoothing,
 });
 
 // Presets inspired by neuralpatterns.io. pow(x, 2.0) is undefined for
@@ -36,42 +39,42 @@ export const NEURAL_PRESETS: NeuralPreset[] = [
     name: 'Worms',
     weights: [0.68, -0.9, 0.68, -0.9, -0.66, -0.9, 0.68, -0.9, 0.68],
     activation: '// Upside-down bell: 0 at x = 0, up to 1.\nreturn 1.0 - 1.0 / pow(2.0, 0.6 * x * x);',
-    look: look('Fire', 0.4, 1.5),
+    look: look('Fire', 0.4, 1.5, 0.85),
     start: 'noise',
   },
   {
     name: 'Mitosis',
     weights: [-0.939, 0.88, -0.939, 0.88, 0.4, 0.88, -0.939, 0.88, -0.939],
     activation: 'return 1.0 - 1.0 / (0.9 * x * x + 1.0);',
-    look: look('Viridis', 0.3, 2),
+    look: look('Viridis', 0.3, 2, 0.5),
     start: 'noise',
   },
   {
     name: 'Slime mould',
     weights: [0.8, -0.85, 0.8, -0.85, -0.2, -0.85, 0.8, -0.85, 0.8],
     activation: 'return 1.0 - 1.0 / (0.89 * x * x + 1.0);',
-    look: look('Lenia', 0.4, 2),
+    look: look('Lenia', 0.4, 2, 0.5),
     start: 'noise',
   },
   {
     name: 'Waves',
     weights: [0.565, -0.716, 0.565, -0.716, 0.627, -0.716, 0.565, -0.716, 0.565],
     activation: 'return abs(1.2 * x);',
-    look: look('Ocean', 0.3, 2),
+    look: look('Ocean', 0.3, 2, 0.6),
     start: 'noise',
   },
   {
     name: 'Stars',
     weights: [0.565, -0.716, 0.565, -0.759, 0.627, -0.759, 0.565, -0.716, 0.565],
     activation: 'return abs(x);',
-    look: look('Neon', 0.6, 2),
+    look: look('Neon', 0.6, 2, 0.6),
     start: 'noise',
   },
   {
     name: 'Pathways',
     weights: [0, 1, 0, 1, 1, 1, 0, 1, 0],
     activation: '// Bell curve: 1 at x = 3.5, 0 far away.\nfloat d = x - 3.5;\nreturn 1.0 / pow(2.0, d * d);',
-    look: look('Classic', 0.3, 1.5),
+    look: look('Classic', 0.3, 1.5, 0.3),
     start: 'noise',
   },
   {
@@ -83,7 +86,7 @@ export const NEURAL_PRESETS: NeuralPreset[] = [
       'if (x == 3.0 || x == 11.0 || x == 12.0)\n' +
       '  return 1.0;\n' +
       'return 0.0;',
-    look: look('Classic', 0, 1.5, 6),
+    look: look('Classic', 0, 1.5, 0, 6),
     start: 'binary',
   },
 ];
@@ -93,7 +96,11 @@ const GRID_WIDTHS = [256, 384, 512, 768, 1024];
 const grid = { width: 512 }; // cells across; the height follows the window's shape
 
 // What the editor edits (weights are read every step).
-const state: EditorState = { weights: [...DEFAULT_PRESET.weights], code: DEFAULT_PRESET.activation };
+const state: EditorState = {
+  weights: [...DEFAULT_PRESET.weights],
+  code: DEFAULT_PRESET.activation,
+  start: DEFAULT_PRESET.start,
+};
 let preset: NeuralPreset = DEFAULT_PRESET; // the preset loaded last
 let workingCode = DEFAULT_PRESET.activation; // the last code that compiled
 
@@ -157,11 +164,11 @@ function compile(code: string): string | null {
   }
 }
 
-/** Starting cells: random values 0..1, or (Game of Life preset) 30% cells at 1. */
+/** Starting cells, by the Start setting: random values 0..1, or 0/1 cells (30% at 1). */
 function randomCells(width: number, height: number): Float32Array {
   const data = new Float32Array(width * height * 4); // RGBA; the value is in red
   for (let i = 0; i < width * height; i++) {
-    data[i * 4] = preset.start === 'binary' ? (Math.random() < 0.3 ? 1 : 0) : Math.random();
+    data[i * 4] = state.start === 'binary' ? (Math.random() < 0.3 ? 1 : 0) : Math.random();
   }
   return data;
 }
@@ -233,6 +240,7 @@ export const neuralRule: Rule = {
       preset = NEURAL_PRESETS.find((p) => p.name === name) ?? DEFAULT_PRESET;
       state.weights = [...preset.weights];
       state.code = preset.activation;
+      state.start = preset.start;
       compile(state.code);
       host.setLook(preset.look);
       host.loadCells(randomCells);
@@ -264,5 +272,44 @@ export const neuralRule: Rule = {
 
   setActive(active) {
     editor?.setActive(active);
+  },
+
+  // Share links / presets, e.g.
+  // "grid=512&w=0.68,-0.9,...&code=return abs(x);&start=noise&preset=Worms".
+  getSettings: () => ({
+    grid: String(grid.width),
+    w: state.weights.join(','),
+    code: workingCode, // the code that is actually running (not a half-typed edit)
+    start: state.start,
+    preset: preset.name,
+  }),
+
+  setSettings(values) {
+    const problems: string[] = [];
+    const width = readNumber(values, 'grid', 1, 100000, problems);
+    if (width !== undefined) {
+      grid.width = GRID_WIDTHS.reduce((best, o) => (Math.abs(o - width) < Math.abs(best - width) ? o : best));
+    }
+    if ('preset' in values) {
+      // Only for the dropdown and the look on rule switch; w and code decide the rule.
+      preset = NEURAL_PRESETS.find((p) => p.name === values.preset) ?? preset;
+    }
+    if ('w' in values) {
+      const weights = values.w.split(',').map(Number);
+      if (weights.length === 9 && weights.every(Number.isFinite)) state.weights = weights;
+      else problems.push('w: needs 9 numbers separated by commas');
+    }
+    if ('start' in values) {
+      if (values.start === 'noise' || values.start === 'binary') state.start = values.start;
+      else problems.push(`start: "${values.start}" is not noise or binary`);
+    }
+    if ('code' in values) {
+      state.code = values.code;
+      const error = compile(values.code);
+      const firstLine = error?.split('\n')[0];
+      if (error !== null) problems.push(`code: did not compile (${firstLine}); kept the previous code`);
+    }
+    editor?.refresh();
+    return problems;
   },
 };

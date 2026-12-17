@@ -15,11 +15,12 @@ import {
 import { runGpuTest } from './gpuTest';
 import { setupInput, wrapView, zoomAt, type View } from './input';
 import { PALETTE_NAMES, buildPaletteLUT, trailFade } from './look';
+import { decodeSnapshot, encodeSnapshot, type Snapshot } from './share';
 import { leniaRule } from './rules/lenia';
 import { lifeRule } from './rules/life';
 import { neuralRule } from './rules/neural';
 import type { Rule, RuleHost } from './rules/rule';
-import { createUI, type Settings, type Stats } from './ui';
+import { createUI, showToast, type Settings, type Stats } from './ui';
 import vertexSource from './shaders/fullscreen.vert?raw';
 import displaySource from './shaders/display.frag?raw';
 import copySource from './shaders/copy.frag?raw';
@@ -27,6 +28,7 @@ import paintSource from './shaders/paint.frag?raw';
 import stampSource from './shaders/stamp.frag?raw';
 import trailSource from './shaders/trail.frag?raw';
 import blurSource from './shaders/blur.frag?raw';
+import smoothSource from './shaders/smooth.frag?raw';
 
 // Sets everything up, connects input and UI, and runs the loop. The
 // simulation itself lives in the rule modules (src/rules/) and their
@@ -77,6 +79,7 @@ let paintProgram: Program;
 let stampProgram: Program;
 let trailProgram: Program;
 let blurProgram: Program;
+let smoothProgram: Program;
 // One 256 x 1 colour lookup texture per palette, by name.
 const paletteTextures = new Map<string, WebGLTexture>();
 // Stamp patterns uploaded as small textures, made once per pattern.
@@ -85,6 +88,10 @@ const patternTextures = new Map<number[][], WebGLTexture>();
 let current: StateBuffer | null = null;
 let next: StateBuffer | null = null;
 // Display-only buffers, the same size as the grid (see resetLookBuffers).
+// shown / shownNext: the smoothed picture (smooth.frag), in the rule's own
+// state format. The display, trails and glow read this, not `current`.
+let shown: StateBuffer | null = null;
+let shownNext: StateBuffer | null = null;
 let trail: StateBuffer | null = null; // fading trails (ping-pong with trailNext)
 let trailNext: StateBuffer | null = null;
 let glowTmp: StateBuffer | null = null; // glow after the horizontal blur
@@ -99,6 +106,7 @@ function initGL(): void {
   stampProgram = new Program(gl, vertexSource, stampSource, 'stamp.frag');
   trailProgram = new Program(gl, vertexSource, trailSource, 'trail.frag');
   blurProgram = new Program(gl, vertexSource, blurSource, 'blur.frag');
+  smoothProgram = new Program(gl, vertexSource, smoothSource, 'smooth.frag');
   patternTextures.clear(); // old textures died with the old context
   paletteTextures.clear();
   for (const name of PALETTE_NAMES) {
@@ -109,6 +117,7 @@ function initGL(): void {
   current = null;
   next = null;
   trail = trailNext = glowTmp = glow = null;
+  shown = shownNext = null;
 }
 
 /**
@@ -118,9 +127,13 @@ function initGL(): void {
  * whenever the grid is replaced (new grid, regrid, Clear/Randomize/presets).
  */
 function resetLookBuffers(): void {
-  for (const b of [trail, trailNext, glowTmp, glow]) if (b) deleteStateBuffer(gl, b);
-  trail = trailNext = glowTmp = glow = null;
+  for (const b of [shown, shownNext, trail, trailNext, glowTmp, glow]) if (b) deleteStateBuffer(gl, b);
+  shown = shownNext = trail = trailNext = glowTmp = glow = null;
   if (!current) return;
+  // The smoothed picture starts as an exact copy of the cells.
+  shown = createStateBuffer(gl, current.width, current.height, [rule.stateSpec()]);
+  shownNext = createStateBuffer(gl, current.width, current.height, [rule.stateSpec()]);
+  runPass(gl, copyProgram, shown, { u_src: current.textures[0] });
   const make = () => createStateBuffer(gl, current!.width, current!.height, [rgba8Spec(gl)]);
   trail = make();
   trailNext = make();
@@ -239,42 +252,63 @@ function simulateStep(): void {
   rule.step(gl, current, next);
   [current, next] = [next, current]; // swap
   stats.generation++;
+  updateShown();
   updateTrails();
 }
 
-/** After a step: fold the new cell values into the fading trails (trail.frag). */
+/** After a step: move the smoothed picture towards the new cells (smooth.frag). */
+function updateShown(): void {
+  if (!current || !shown || !shownNext) return;
+  runPass(gl, smoothProgram, shownNext, { u_state: current.textures[0], u_shown: shown.textures[0] }, () => {
+    smoothProgram.setFloat('u_amount', 1 - settings.look.smoothing);
+  });
+  [shown, shownNext] = [shownNext, shown];
+}
+
+/** After a step: fold the (smoothed) cell values into the fading trails (trail.frag). */
 function updateTrails(): void {
-  if (!current || !trail || !trailNext) return;
-  runPass(gl, trailProgram, trailNext, { u_state: current.textures[0], u_trail: trail.textures[0] }, () => {
+  if (!shown || !trail || !trailNext) return;
+  runPass(gl, trailProgram, trailNext, { u_state: shown.textures[0], u_trail: trail.textures[0] }, () => {
     trailProgram.setFloat('u_fade', trailFade(settings.look.trailLength));
   });
   [trail, trailNext] = [trailNext, trail];
 }
 
-/** Paint or erase along a stroke (cell centres), as one GPU pass. */
+/**
+ * Run a brush pass (paint.frag or stamp.frag) on the cells, and the same
+ * pass on the smoothed picture, so a stroke shows at once even while
+ * paused (the smoothed picture otherwise only changes when steps happen).
+ * `setUniforms` must give the same values both times (no Math.random inside).
+ */
+function brushPass(program: Program, extraInputs: Record<string, WebGLTexture>, setUniforms: () => void): void {
+  if (!current || !next) return;
+  runPass(gl, program, next, { u_state: current.textures[0], ...extraInputs }, setUniforms);
+  [current, next] = [next, current];
+  if (shown && shownNext) {
+    runPass(gl, program, shownNext, { u_state: shown.textures[0], ...extraInputs }, setUniforms);
+    [shown, shownNext] = [shownNext, shown];
+  }
+}
+
+/** Paint or erase along a stroke (cell centres). */
 function paint(from: [number, number], to: [number, number], alive: boolean): void {
   if (!current || !next) return;
   const brush = rule.brush();
   if (alive && brush.kind === 'stamp') return stampAlong(from, to, brush.pattern);
-  runPass(gl, paintProgram, next, { u_state: current.textures[0] }, () => {
+  const seed = Math.random() * 1000; // same noise for the cells and the smoothed picture
+  const setUniforms = () => {
     paintProgram.setVec2('u_from', from[0], from[1]);
     paintProgram.setVec2('u_to', to[0], to[1]);
     paintProgram.setFloat('u_radius', settings.brushSize * 0.5);
     paintProgram.setFloat('u_value', alive ? 1 : 0);
     paintProgram.setInt('u_noise', brush.kind === 'noise' ? 1 : 0);
-    paintProgram.setFloat('u_seed', Math.random() * 1000);
-  });
-  [current, next] = [next, current];
+    paintProgram.setFloat('u_seed', seed);
+  };
+  brushPass(paintProgram, {}, setUniforms);
   // Erasing also wipes the trails under the brush, or erased cells would
   // still show as their trail (the trail only fades when steps happen).
   if (!alive && trail && trailNext) {
-    runPass(gl, paintProgram, trailNext, { u_state: trail.textures[0] }, () => {
-      paintProgram.setVec2('u_from', from[0], from[1]);
-      paintProgram.setVec2('u_to', to[0], to[1]);
-      paintProgram.setFloat('u_radius', settings.brushSize * 0.5);
-      paintProgram.setFloat('u_value', 0);
-      paintProgram.setInt('u_noise', 0);
-    });
+    runPass(gl, paintProgram, trailNext, { u_state: trail.textures[0] }, setUniforms);
     [trail, trailNext] = [trailNext, trail];
   }
   needsDraw = true;
@@ -303,11 +337,11 @@ function stampAlong(from: [number, number], to: [number, number], pattern: numbe
   const spacing = pattern.length * 1.2;
   if (!newStroke && Math.hypot(to[0] - lastStamp[0], to[1] - lastStamp[1]) < spacing) return;
   lastStamp = to;
-  runPass(gl, stampProgram, next!, { u_state: current!.textures[0], u_pattern: patternTexture(pattern) }, () => {
+  const turns = Math.floor(Math.random() * 4); // random direction
+  brushPass(stampProgram, { u_pattern: patternTexture(pattern) }, () => {
     stampProgram.setVec2('u_centre', to[0], to[1]);
-    stampProgram.setInt('u_turns', Math.floor(Math.random() * 4)); // random direction
+    stampProgram.setInt('u_turns', turns);
   });
-  [current, next] = [next, current];
   needsDraw = true;
 }
 
@@ -316,9 +350,9 @@ function stampAlong(from: [number, number], to: [number, number], pattern: numbe
  * horizontally into glowTmp, then vertically into glow (blur.frag).
  */
 function updateGlow(): void {
-  if (!current || !trail || !glowTmp || !glow) return;
+  if (!shown || !trail || !glowTmp || !glow) return;
   const sigma = settings.look.glowSize;
-  runPass(gl, blurProgram, glowTmp, { u_a: current.textures[0], u_b: trail.textures[0] }, () => {
+  runPass(gl, blurProgram, glowTmp, { u_a: shown.textures[0], u_b: trail.textures[0] }, () => {
     blurProgram.setVec2('u_dir', 1, 0);
     blurProgram.setFloat('u_sigma', sigma);
   });
@@ -330,7 +364,7 @@ function updateGlow(): void {
 }
 
 function draw(): void {
-  if (!current || !trail || !glow) return;
+  if (!current || !shown || !trail || !glow) return;
   if (settings.look.glow > 0) updateGlow();
   const dpr = window.devicePixelRatio || 1;
   const screenCell = cellSize() * view.zoom; // on-screen cell size, CSS px
@@ -341,7 +375,7 @@ function draw(): void {
   const brush = rule.brush();
   const previewRadius = brush.kind === 'stamp' ? brush.pattern.length / 2 : settings.brushSize / 2;
   const inputs = {
-    u_state: current.textures[0],
+    u_state: shown.textures[0], // the smoothed picture (equal to the cells when Smoothing is 0)
     u_trail: trail.textures[0],
     u_palette: paletteTextures.get(settings.look.palette) ?? paletteTextures.get('Classic')!,
     u_glowTex: glow.textures[0],
@@ -454,7 +488,97 @@ const ruleHost: RuleHost = {
   },
 };
 
-createUI(settings, view, stats, RULES, ruleHost, {
+// --- Share links, presets and screenshots ---
+
+/** Everything needed to recreate the current settings (not the cells). */
+function currentSnapshot(): Snapshot {
+  return {
+    rule: rule.id,
+    stepsPerSecond: settings.stepsPerSecond,
+    brushSize: settings.brushSize,
+    look: { ...settings.look },
+    ruleSettings: rule.getSettings(),
+  };
+}
+
+/**
+ * Apply a snapshot: give the rule its own settings first (they can change
+ * the grid size), then switch to it (fresh random grid), then the general
+ * settings. Returns notes about values that had to be skipped.
+ */
+function applySnapshot(s: Snapshot): string[] {
+  const target = RULES.find((r) => r.id === s.rule);
+  if (!target) return [`rule: "${s.rule}" is not a known rule`];
+  const problems = target.setSettings(s.ruleSettings);
+  if (!switchRule(s.rule)) return [...problems, `this GPU can't run ${target.name}`];
+  settings.stepsPerSecond = s.stepsPerSecond;
+  settings.brushSize = s.brushSize;
+  Object.assign(settings.look, s.look);
+  needsDraw = true;
+  return problems;
+}
+
+/**
+ * Apply the settings in a link's # part (or a saved preset, which stores
+ * the same text). Returns null if it holds no settings at all, else the
+ * notes about skipped values (empty = everything applied).
+ */
+function loadHash(hash: string): string[] | null {
+  const decoded = decodeSnapshot(
+    hash,
+    RULES.map((r) => r.id),
+    (id) => (RULES.find((r) => r.id === id) ?? RULES[0]).defaults,
+  );
+  if (!decoded) return null;
+  let problems = decoded.problems;
+  safely(() => {
+    problems = [...problems, ...applySnapshot(decoded.snapshot)];
+  });
+  return problems;
+}
+
+/** Tell the user about link values that were skipped (if any). */
+function reportProblems(what: string, problems: string[] | null): void {
+  if (problems && problems.length > 0) {
+    const list = problems.map((p) => `• ${p}`).join('\n');
+    showToast(`${what}: some settings were skipped or adjusted:\n${list}`, 8000);
+  }
+}
+
+/**
+ * Download a PNG of the canvas, without the brush preview. A WebGL canvas
+ * is only guaranteed to hold the picture right after drawing, so we draw
+ * and call toBlob() in the same go (toBlob copies the picture immediately).
+ */
+function screenshot(): void {
+  const savedBrush = brushCell;
+  brushCell = null;
+  safely(draw);
+  brushCell = savedBrush;
+  needsDraw = true; // put the brush preview back on the next frame
+  canvas.toBlob((blob) => {
+    if (!blob) return showToast('Screenshot failed: the browser returned no image.');
+    // Local date and time for the file name, e.g. 2026-12-17_23-15-02.
+    const d = new Date();
+    const two = (n: number) => String(n).padStart(2, '0');
+    const stamp =
+      `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_` +
+      `${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`;
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `${rule.id}-${stamp}.png`;
+    link.click(); // starts the download
+    // Free the temporary URL a little later: freeing it at once can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    showToast(`Screenshot saved: ${link.download}`);
+  }, 'image/png');
+}
+
+// A link opened with settings after # (e.g. shared by someone): apply them
+// before the panel is built, so the panel shows them.
+reportProblems('Link', loadHash(window.location.hash));
+
+const ui = createUI(settings, view, stats, RULES, ruleHost, {
   setRule: (id) => {
     let ok = false;
     safely(() => {
@@ -482,12 +606,25 @@ createUI(settings, view, stats, RULES, ruleHost, {
     if (current) wrapView(view, current.width, current.height);
     needsDraw = true;
   },
+  currentHash: () => encodeSnapshot(currentSnapshot()),
+  loadHash,
+  screenshot,
+});
+
+// Pasting a different link into the same tab only changes the # part,
+// which doesn't reload the page, so apply it here.
+window.addEventListener('hashchange', () => {
+  const problems = loadHash(window.location.hash);
+  if (problems === null) return;
+  ui.refresh();
+  if (problems.length > 0) reportProblems('Link', problems);
+  else showToast('Loaded the settings from the link.');
 });
 
 // Dev check: ?test=1 compares the GPU rules against the CPU references.
 if (params.has('test')) {
   try {
-    const result = runGpuTest();
+    const result = runGpuTest(RULES);
     showMessage(result.message, result.pass ? 'test-box pass' : 'test-box fail');
   } catch (e) {
     showMessage(describeError(e));

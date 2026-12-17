@@ -1,5 +1,5 @@
 // The control panel (lil-gui), keyboard shortcuts, the help card, the
-// "Paused" badge and the UI scale.
+// "Paused" badge, short pop-up messages (toasts) and the UI scale.
 //
 // lil-gui builds a panel from a plain object: gui.add(obj, 'name', min, max)
 // makes a slider that reads and writes obj.name; if obj.name is a function,
@@ -8,8 +8,9 @@
 
 import GUI from 'lil-gui';
 import { MAX_ZOOM, MIN_ZOOM, type View } from './input';
-import { PALETTE_NAMES, type Look } from './look';
+import { LOOK_RANGES, PALETTE_NAMES, type Look } from './look';
 import { tip, type Rule, type RuleHost } from './rules/rule';
+import { BRUSH_RANGE, SPEED_RANGE, deletePreset, loadSavedPresets, savePreset } from './share';
 
 /** Settings the panel edits directly. main.ts reads them every frame. */
 export interface Settings {
@@ -34,10 +35,39 @@ export interface UIActions {
   resetView(): void;
   setZoom(zoom: number): void; // zoom around the centre of the screen
   redraw(): void; // a look setting changed: draw again (also while paused)
+  currentHash(): string; // the current settings as share-link text (after the #)
+  loadHash(hash: string): string[] | null; // apply link text; notes about skipped values (null = no settings in it)
+  screenshot(): void; // download a PNG of the canvas
+}
+
+/** What createUI gives back to main.ts. */
+export interface UIHandle {
+  /** Re-sync the whole panel after settings changed outside it (e.g. a link was opened). */
+  refresh(): void;
 }
 
 const HELP_HIDDEN_KEY = 'nca.helpHidden'; // remembers if the user closed the help card
 const TEXT_SIZE_KEY = 'nca.textSize'; // remembers the "Text size" slider
+
+/**
+ * Show a short message at the bottom of the screen that fades after
+ * `ms` milliseconds ("Link copied", "Preset saved", link problems...).
+ * A new message replaces the previous one.
+ */
+let toastTimer = 0;
+export function showToast(text: string, ms = 3000): void {
+  let toast = document.querySelector<HTMLDivElement>('.toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.className = 'toast';
+    toast.setAttribute('role', 'status'); // screen readers announce it
+    document.body.appendChild(toast);
+  }
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (toast.hidden = true), ms);
+}
 
 /**
  * Size the panel, help card and badge to the screen. Big or high-resolution
@@ -57,7 +87,7 @@ export function createUI(
   rules: Rule[],
   ruleHost: RuleHost,
   actions: UIActions,
-): void {
+): UIHandle {
   const gui = new GUI({ title: 'Cellular Automata' });
 
   // --- UI size ---
@@ -89,11 +119,13 @@ export function createUI(
       <tr><td><kbd>R</kbd> / <kbd>C</kbd></td><td>Randomize / clear</td></tr>
       <tr><td><kbd>0</kbd></td><td>Reset zoom and position</td></tr>
       <tr><td><kbd>P</kbd></td><td>Next colour palette</td></tr>
+      <tr><td><kbd>S</kbd></td><td>Save a screenshot (PNG)</td></tr>
       <tr><td><kbd>H</kbd></td><td>Show / hide this help</td></tr>
     </table>
     <p class="help-tip">Tip: pick a rule at the top of the panel. Pause, draw
     a shape, then press Space to watch it evolve. Open <b>Look</b> for colours,
-    fading trails and glow.</p>
+    smoothing, trails and glow, and <b>Presets &amp; sharing</b> to save your
+    settings or copy a link to them.</p>
   `;
   document.body.appendChild(help);
 
@@ -146,7 +178,7 @@ export function createUI(
     'Advance exactly one generation. Available while paused.',
   );
   tip(
-    sim.add(settings, 'stepsPerSecond', 1, 120, 1).name('Speed (steps/s)'),
+    sim.add(settings, 'stepsPerSecond', ...SPEED_RANGE, 1).name('Speed (steps/s)'),
     'How many generations are computed per second.',
   );
   tip(
@@ -171,7 +203,7 @@ export function createUI(
 
   const brush = gui.addFolder('Brush');
   tip(
-    brush.add(settings, 'brushSize', 1, 60, 1).name('Size (cells)'),
+    brush.add(settings, 'brushSize', ...BRUSH_RANGE, 1).name('Size (cells)'),
     'Brush diameter in cells, for drawing, spraying and erasing. (Lenia\'s creature brush always ' +
       "places a whole creature.) The blue tint shows what the brush will hit.",
   );
@@ -187,17 +219,105 @@ export function createUI(
     'Colours for empty to fully alive cells. The first colour is the background.',
   );
   tip(
-    look.add(settings.look, 'trailLength', 0, 60, 1).name('Trail length (steps)').onChange(redraw).listen(),
+    look.add(settings.look, 'trailLength', ...LOOK_RANGES.trailLength, 1).name('Trail length (steps)').onChange(redraw).listen(),
     'Cells fade out over this many steps after they die, leaving a trail. 0 = no trails. ' +
       'Trails restart after Clear, Randomize or a grid change.',
   );
   tip(
-    look.add(settings.look, 'glow', 0, 2, 0.05).name('Glow strength').onChange(redraw).listen(),
+    look.add(settings.look, 'glow', ...LOOK_RANGES.glow, 0.05).name('Glow strength').onChange(redraw).listen(),
     'A soft light around bright cells. 0 = no glow.',
   );
   tip(
-    look.add(settings.look, 'glowSize', 0.5, 10, 0.5).name('Glow size (cells)').onChange(redraw).listen(),
+    look.add(settings.look, 'glowSize', ...LOOK_RANGES.glowSize, 0.5).name('Glow size (cells)').onChange(redraw).listen(),
     'How far the glow spreads, in cells. Only matters when Glow strength is above 0.',
+  );
+  tip(
+    look.add(settings.look, 'smoothing', ...LOOK_RANGES.smoothing, 0.05).name('Smoothing').onChange(redraw).listen(),
+    'Hides flicker: each step, the picture only moves part of the way towards the new cells, so cells that ' +
+      'flip back and forth every step blend into a calm image. 0 = off (exact cells). Higher = calmer, but ' +
+      'fast changes blur a little. Only the picture changes, never the simulation.',
+  );
+
+  // --- Presets & sharing ---
+  // Saved presets live in localStorage (see share.ts) as the same text a share link carries.
+  const sharing = gui.addFolder('Presets & sharing');
+  const presetUi = { name: '', selected: '' };
+  const presetNames = () => loadSavedPresets().map((p) => p.name);
+  /** Load link text (a saved preset's) and show the result. */
+  const loadAndReport = (hash: string, label: string) => {
+    const problems = actions.loadHash(hash);
+    refresh();
+    if (problems && problems.length > 0) {
+      const list = problems.map((p) => `• ${p}`).join('\n');
+      showToast(`${label}: some settings were skipped or adjusted:\n${list}`, 8000);
+    } else {
+      showToast(`Loaded ${label}.`);
+    }
+  };
+  const presetButtons = {
+    save: () => {
+      const name = presetUi.name.trim();
+      if (!name) return showToast('Type a name for the preset first.');
+      const overwrite = presetNames().includes(name);
+      savePreset(name, actions.currentHash());
+      presetUi.selected = name;
+      updatePresetList();
+      showToast(overwrite ? `Updated preset "${name}".` : `Saved preset "${name}".`);
+    },
+    load: () => {
+      const preset = loadSavedPresets().find((p) => p.name === presetUi.selected);
+      if (!preset) return showToast('No saved preset selected.');
+      loadAndReport(preset.hash, `"${preset.name}"`);
+    },
+    remove: () => {
+      if (!presetNames().includes(presetUi.selected)) return showToast('No saved preset selected.');
+      deletePreset(presetUi.selected);
+      showToast(`Deleted preset "${presetUi.selected}".`);
+      presetUi.selected = '';
+      updatePresetList();
+    },
+    copyLink: async () => {
+      const link = `${window.location.href.split('#')[0]}#${actions.currentHash()}`;
+      try {
+        await navigator.clipboard.writeText(link);
+        showToast('Link copied. Anyone who opens it gets these settings (with a fresh random grid).');
+      } catch {
+        // No clipboard access (e.g. some browsers on plain http): let the user copy it by hand.
+        window.prompt('Copy this link:', link);
+      }
+    },
+    screenshot: () => actions.screenshot(),
+  };
+  tip(
+    sharing.add(presetUi, 'name').name('Name'),
+    'A name for "Save current settings". Saving under an existing name replaces that preset.',
+  );
+  tip(
+    sharing.add(presetButtons, 'save').name('Save current settings'),
+    'Save the rule, its settings, speed, brush and look under the name above, in this browser. ' +
+      'The cells themselves are not saved.',
+  );
+  // The dropdown's options change when presets are saved or deleted.
+  // lil-gui's options() replaces the controller, so we keep the newest one.
+  let presetList = sharing.add(presetUi, 'selected', ['']).name('My presets');
+  const updatePresetList = () => {
+    const names = presetNames();
+    if (!names.includes(presetUi.selected)) presetUi.selected = names[0] ?? '';
+    presetList = presetList.options(names.length > 0 ? names : ['']);
+    tip(presetList, names.length > 0 ? 'Your saved presets. Pick one, then press Load.' : 'No saved presets yet.');
+  };
+  updatePresetList();
+  tip(sharing.add(presetButtons, 'load').name('Load selected'), 'Apply the selected preset. The grid restarts.');
+  tip(sharing.add(presetButtons, 'remove').name('Delete selected'), 'Remove the selected preset from this browser.');
+  tip(
+    sharing.add(presetButtons, 'copyLink').name('Copy share link'),
+    'Copy a link with all current settings (rule, its settings, speed, brush, look). Opening it ' +
+      'recreates them with a fresh random grid. Note: a Neural link contains activation code that ' +
+      'runs on the GPU of whoever opens it.',
+  );
+  tip(
+    sharing.add(presetButtons, 'screenshot').name('Screenshot  [S]'),
+    'Download a PNG of the simulation (without the panel and the brush preview).',
   );
 
   const viewFolder = gui.addFolder('View');
@@ -229,6 +349,15 @@ export function createUI(
   );
 
   tip(gui.add(buttons, 'help').name('Show / hide help  [H]'), 'Mouse and keyboard controls.');
+
+  /**
+   * After settings changed outside the panel (a link or preset was loaded):
+   * remember the new rule and refresh everything that shows it.
+   */
+  function refresh(): void {
+    activeRuleId = settings.ruleId;
+    applyRule();
+  }
 
   /** Show the active rule's folder and help text, and refresh values the switch changed. */
   function applyRule(): void {
@@ -270,6 +399,7 @@ export function createUI(
       '0': buttons.resetView,
       h: buttons.help,
       p: buttons.nextPalette,
+      s: presetButtons.screenshot,
     };
     const handler = handlers[e.key.toLowerCase()];
     if (!handler) return;
@@ -278,4 +408,6 @@ export function createUI(
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     handler();
   });
+
+  return { refresh };
 }

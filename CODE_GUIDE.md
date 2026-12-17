@@ -4,7 +4,7 @@ A plain-language tour of the code: what each file does, how the pieces fit toget
 
 This guide is updated whenever the code changes. `CLAUDE.md` holds the plan and rules; this file explains the code as it exists now. For a lookup of every function see `CODE_REFERENCE.md`; for what changed in each stage see `STAGES.md`.
 
-**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU), Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card), Stage 4a (the Lenia rule and the rule system), Stage 4b (the look: colour palettes, fading trails, glow) and Stage 5 (the Neural rule and its live rule editor).
+**Covers:** Stage 0 (setup), Stage 1 (Game of Life on the CPU, kept as the reference), Stage 2 (Game of Life on the GPU), Stage 3 (mouse painting, zoom/pan, control panel, keyboard shortcuts, help card), Stage 4a (the Lenia rule and the rule system), Stage 4b (the look: colour palettes, fading trails, glow), Stage 5 (the Neural rule and its live rule editor) and Stage 7 (share links, saved presets, screenshots, and Smoothing against flicker).
 
 ---
 
@@ -18,10 +18,11 @@ index.html ──loads──▶ src/main.ts ──uses──▶ src/gl.ts       
                                      ├──uses──▶ src/rules/*.ts   (one module per rule: Life, Lenia, Neural)
                                      │              ├──uses──▶ src/shaders/life.frag, lenia.frag, neural.frag
                                      │              └──uses──▶ src/editor.ts (Neural's rule editor card)
-                                     ├──uses──▶ src/shaders/*    (display, copy, paint, stamp, trail, blur)
+                                     ├──uses──▶ src/shaders/*    (display, copy, paint, stamp, trail, blur, smooth)
                                      ├──uses──▶ src/look.ts      (palettes, trail fade: the "look")
                                      ├──uses──▶ src/input.ts     (mouse: paint, erase, zoom, pan)
-                                     ├──uses──▶ src/ui.ts        (lil-gui panel, keys, help card)
+                                     ├──uses──▶ src/ui.ts        (lil-gui panel, keys, help card, toasts)
+                                     ├──uses──▶ src/share.ts     (settings <-> link text, saved presets)
                                      └──uses──▶ src/gpuTest.ts   (?test=1: CPU vs GPU check)
 ```
 
@@ -70,6 +71,8 @@ The CPU no longer touches individual cells after the start. That's why tiny cell
 | `src/shaders/display.frag` | Turns cells into screen colours (palette, trails, glow, cell size, gaps, zoom/pan, brush preview) | the old `draw()` |
 | `src/shaders/trail.frag` | After each step, updates the fading trails (display only) | — |
 | `src/shaders/blur.frag` | Blurs the brightness in one direction, for the glow (display only) | `scipy.ndimage.gaussian_filter1d` |
+| `src/shaders/smooth.frag` | After each step, moves the smoothed picture part of the way towards the new cells (display only, against flicker) | an exponential moving average |
+| `src/share.ts` | Settings to share-link text and back; saved presets in `localStorage` | `urllib.parse.urlencode` / `parse_qs` + a small JSON store |
 | `src/shaders/copy.frag` | Copies one texture into another (resize, readback) | `resizeGrid()` |
 | `src/shaders/paint.frag` | Sets cells along a brush stroke to alive, dead or random noise | — |
 | `src/shaders/stamp.frag` | Places a small pattern (an Orbium) into the grid, rotated | — |
@@ -177,8 +180,10 @@ Each rule is a **module** in `src/rules/` that fills in the `Rule` interface fro
 | `defaults` | 10 steps/s, brush 3, Classic look | 30 steps/s, brush 16, Lenia palette + glow 0.6 | 60 steps/s, brush 6, the look of the preset loaded last (a getter) |
 | `addControls(folder, host)` | Cell size slider | grid width, R, μ, σ, dt, Brush type, Load Orbium | grid width, Show/hide editor; also creates the editor card |
 | `setActive(active)` (optional) | — | — | shows or hides the editor card |
+| `getSettings()` | `cell` | `grid`, `R`, `mu`, `sigma`, `dt`, `lbrush` | `grid`, `w` (9 weights), `code`, `start`, `preset` |
+| `setSettings(values)` | reads them back (from a link or saved preset), clamps numbers to the slider ranges, and returns notes about anything it skipped | same | same; `code` is compiled first and kept only if it compiles |
 
-`main.ts` only ever calls these. Adding the Neural rule (Stage 5) worked exactly that way: `rules/neural.ts` plus its shader, and one entry in the `RULES` list in `main.ts`. The only interface additions were the optional `setActive` hook and the host's `setLook`.
+`main.ts` only ever calls these. Adding the Neural rule (Stage 5) worked exactly that way: `rules/neural.ts` plus its shader, and one entry in the `RULES` list in `main.ts`. The only interface additions were the optional `setActive` hook and the host's `setLook`. Stage 7 added `getSettings` / `setSettings` for share links: each rule turns its own settings into short text keys (a `Record<string, string>`, like a Python `dict[str, str]`) and reads them back. The helper `readNumber()` in `rule.ts` does the common part: parse a number, clamp it to a range, or note that it wasn't a number.
 
 A rule's own controls can ask the app for three things through a **`RuleHost`**: `regrid()` (my grid size setting changed; rebuild, keeping the pattern), `loadCells(make)` (replace all cells, e.g. with a preset) and `setLook(look)` (change palette, trails and glow; used by Neural presets).
 
@@ -202,6 +207,16 @@ so a cell that dies stays lit and fades out over the next steps. `fade` is chose
 - **LINEAR filtering.** The blurred texture is much smaller than the screen. Read with NEAREST it would look blocky, so this one texture uses LINEAR filtering: reading between texel centres blends the nearest four, giving a smooth halo. Cell states keep NEAREST, so cells stay sharp.
 - **Mixing it in.** `display.frag` turns the blurred brightness into a glow amount with `1 - exp(-strength × blur × 4)`, which grows quickly and then levels off, and adds it with a **"screen" blend**, `1 - (1 - colour) × (1 - glow)`. That brightens the way overlapping light does and never goes past white. The glow also lights up the gaps between Life cells.
 
+**Smoothing calms flicker (Stage 7).** Many Neural rules make cells flip between bright and dark on *every* step, which at 60 steps/s looks like strobing. Smoothing shows a running average instead of the raw cells. Each step, `smooth.frag` computes, per cell:
+
+```
+shown = mix(shown, cells, 1 - smoothing)    # = shown + (1 - smoothing) * (cells - shown)
+```
+
+This is an **exponential moving average** (EMA), like `pandas.Series.ewm`. A cell that flips every step averages to a steady middle value, while anything that stays put for a few steps shows at full strength. Measured on the CPU for Worms, smoothing 0.85 cuts the frame-to-frame change from 0.37 to 0.04 while keeping most of the contrast (a plain average of two steps did much worse).
+
+The smoothed picture lives in two more ping-pong buffers, `shown` / `shownNext`, in the **rule's own state format** (R8 for Life, float for Lenia/Neural, so no precision is lost). The display, trails and glow all read `shown` instead of the cells. With smoothing 0, `shown` is an exact copy of the cells. Brush strokes are applied to both the cells and `shown`, so painting appears at once, even while paused. Like the rest of the look, it never feeds back into the simulation.
+
 ## 5e. The Neural rule and the live editor (new in Stage 5)
 
 In the style of Emergent Garden's **neuralpatterns.io**. (For how to *use* it, with examples and GLSL tips, see `NEURAL_GUIDE.md`.) Each step, every cell does two things:
@@ -223,7 +238,9 @@ Small changes to either give completely different worlds: worms, expanding waves
 - `pow(x, 2.0)` is *undefined* for negative `x` in GLSL; write `x * x`;
 - numbers need a decimal point: `1.0`, not `1` (GLSL won't mix int and float).
 
-**Presets** set the weights, the activation code and a matching look (palette and glow), then restart the grid from random values. "Game of Life" is a neat one: centre weight 9, the others 1, so `x` = neighbours + 9 if alive, and the activation says alive if `x` is 3 (birth), 11 or 12 (survival). The test uses it to prove the Neural shader is right (see section 12).
+**Presets** set the weights, the activation code, the **Start** pattern and a matching look (palette, glow, smoothing), then restart the grid.
+
+**Start pattern (Stage 7).** The editor's **Start** dropdown says how Randomize fills the grid: *Random values (0 to 1)* or *0 and 1 cells* (30% exactly 1). Game of Life-style rules test for exact whole numbers like `x == 3.0`, so they need the second; before Stage 7 only the Game of Life preset knew that, so typing its weights and formula by hand gave a rule that died at once. "Game of Life" is a neat one: centre weight 9, the others 1, so `x` = neighbours + 9 if alive, and the activation says alive if `x` is 3 (birth), 11 or 12 (survival). The test uses it to prove the Neural shader is right (see section 12).
 
 **Risk:** an endless loop in your code (e.g. `while (true) {}`) can freeze the GPU. The browser then resets the WebGL context, and the app rebuilds everything (see Context loss), with a fresh random grid. Since `workingCode` only changes on a successful compile, the rebuild uses the last code that compiled.
 
@@ -309,6 +326,10 @@ It runs once per cell after every step: `max(value now, old trail × u_fade − 
 
 It runs once per cell and averages the cells along one line (`u_dir` = (1, 0) for horizontal, (0, 1) for vertical), out to 2 × `u_sigma` cells, weighted by a Gaussian bell curve `exp(-i² / 2σ²)`. Dividing by the total weight means an evenly lit area keeps its brightness. Each cell's brightness is `max(u_a, u_b)`: in the first pass that's the state and the trail; in the second pass both are the first pass's result. It wraps at the edges like the rules.
 
+### `smooth.frag`: the smoothed picture
+
+Runs once per cell after every step: `mix(shown, state, u_amount)` with `u_amount = 1 − Smoothing`. `mix(a, b, t)` is GLSL's `a + t × (b − a)`. With `u_amount = 1` (Smoothing 0) it is a plain copy. See section 5d.
+
 ### `paint.frag`: the brush
 
 It runs once per cell, like `life.frag`, and writes a copy of the state in which every cell close enough to the brush stroke is set to `u_value` (1 = draw, 0 = erase). The stroke is a **line segment** from the previous mouse position (`u_from`) to the current one (`u_to`). A fast mouse jumps several cells between events, so painting along the line instead of at single points keeps the stroke solid.
@@ -338,7 +359,7 @@ It copies all four channels, so it works for any state format.
 ### App state
 
 ```ts
-const RULES: Rule[] = [lifeRule, leniaRule];
+const RULES: Rule[] = [lifeRule, leniaRule, neuralRule];
 let rule: Rule = lifeRule;
 const settings: Settings = { ruleId, paused, stepsPerSecond, brushSize, look };
 const view: View = { zoom: 1, offsetX: 0, offsetY: 0 };
@@ -347,19 +368,19 @@ let brushCell: [number, number] | null = null;
 let needsDraw = true;
 ```
 - `RULES` lists every rule (in dropdown order: Life, Lenia, Neural); `rule` is the one running.
-- `settings` is edited directly by the control panel; the loop reads it every frame. (Objects are passed by reference in TypeScript, as in Python, so `ui.ts` and `main.ts` see the same object.) Rule-specific settings, like Life's cell size or Lenia's μ, live in the rule modules. `settings.look` holds the Look folder's palette, trail length, glow strength and glow size.
+- `settings` is edited directly by the control panel; the loop reads it every frame. (Objects are passed by reference in TypeScript, as in Python, so `ui.ts` and `main.ts` see the same object.) Rule-specific settings, like Life's cell size or Lenia's μ, live in the rule modules. `settings.look` holds the Look folder's palette, trail length, glow strength, glow size and smoothing.
 - `view` is the zoom and pan, shared with `input.ts`.
 - `stats.generation` counts steps since the last Clear/Randomize/preset; the panel shows it.
 - `brushCell` is where to draw the brush preview, or `null` when the mouse isn't over the canvas.
 - `needsDraw` says "redraw on the next frame even though no step happened", for example after painting, zooming or moving the mouse while paused.
 
-The only URL option is `?test=1`.
+The only URL option is `?test=1`. Settings in a share link go after `#` instead (see "Share links, presets and screenshots" below).
 
 ### GPU resources
 
-`initGL()` gets the context, compiles the six shared programs (`displayProgram`, `copyProgram`, `paintProgram`, `stampProgram`, `trailProgram`, `blurProgram`), uploads one palette lookup texture per palette (`paletteTextures`), and calls every rule's `init()`, so each compiles its own shader. `current` and `next` are the two ping-pong `StateBuffer`s. `patternTextures` caches stamp patterns uploaded as textures.
+`initGL()` gets the context, compiles the seven shared programs (`displayProgram`, `copyProgram`, `paintProgram`, `stampProgram`, `trailProgram`, `blurProgram`, `smoothProgram`), uploads one palette lookup texture per palette (`paletteTextures`), and calls every rule's `init()`, so each compiles its own shader. `current` and `next` are the two ping-pong `StateBuffer`s. `patternTextures` caches stamp patterns uploaded as textures.
 
-The display-only buffers, all RGBA8 and the same size as the grid: `trail` / `trailNext` (ping-pong for the trails), `glowTmp` (after the horizontal blur) and `glow` (after both, with LINEAR filtering).
+The display-only buffers, all the same size as the grid: `shown` / `shownNext` (the smoothed picture, in the rule's own format), and, in RGBA8, `trail` / `trailNext` (ping-pong for the trails), `glowTmp` (after the horizontal blur) and `glow` (after both, with LINEAR filtering).
 
 ### Building the grid
 
@@ -369,7 +390,7 @@ The display-only buffers, all RGBA8 and the same size as the grid: `trail` / `tr
 | `regrid()` | window resize (Life only), Cell size / Grid width change | new size, **keeping the cells**: copies the old grid in with `copy.frag` (crop/pad) |
 | `loadCells(make)` | Randomize, Clear, presets | same size, every cell replaced by `make(width, height)`; generation back to 0 |
 | `matchNext()` | after any of those | makes `next` the same size and format as `current` |
-| `resetLookBuffers()` | after any of those | recreates the trail and glow buffers at the grid's size, empty, so trails start fresh |
+| `resetLookBuffers()` | after any of those | recreates the display-only buffers at the grid's size: `shown` starts as a copy of the cells, trails start empty |
 | `wantedGridSize()` | | the rule's `gridSize()`, capped at the GPU's `MAX_TEXTURE_SIZE` |
 | `resizeCanvas()` | startup, window resize | canvas backing store = window size × `devicePixelRatio` |
 
@@ -388,8 +409,9 @@ Each one is a single pass followed by a ping-pong swap:
 rule.step(gl, current, next);
 [current, next] = [next, current];
 ```
-- After each step, `updateTrails()` runs `trail.frag` (state + old trail → new trail) and swaps `trail` / `trailNext`.
-- `paint(from, to, alive)` looks at `rule.brush()`. **Solid or noise:** one pass of `paintProgram` with the stroke ends, the radius, 1 or 0, the noise flag and a random seed. **Stamp** (and not erasing): hands over to `stampAlong()`. **Erasing** also runs `paintProgram` on the trail texture with value 0; otherwise erased cells would still show their trail until steps make it fade (and not at all while paused).
+- After each step, `updateShown()` runs `smooth.frag` (cells + old `shown` → new `shown`), then `updateTrails()` runs `trail.frag` (`shown` + old trail → new trail). Each swaps its pair of buffers.
+- `brushPass(program, extraInputs, setUniforms)` runs a brush shader on the cells and then the same pass on `shown`, so strokes show at once even with smoothing on. That's why random values (the noise seed, the stamp's rotation) are picked **once, before** the passes: both must get the same values.
+- `paint(from, to, alive)` looks at `rule.brush()`. **Solid or noise:** a `brushPass` of `paintProgram` with the stroke ends, the radius, 1 or 0, the noise flag and a random seed. **Stamp** (and not erasing): hands over to `stampAlong()`. **Erasing** also runs `paintProgram` on the trail texture with value 0; otherwise erased cells would still show their trail until steps make it fade (and not at all while paused).
 - `stampAlong(from, to, pattern)` places a pattern on mouse-down. While dragging, it places another only after the mouse has moved 1.2 pattern-widths from the last one, so creatures don't pile up. Each stamp gets a random rotation.
 - `patternTexture(pattern)` uploads a pattern (a list of rows) as an R32F texture on first use and caches it in a `Map`.
 
@@ -397,7 +419,7 @@ rule.step(gl, current, next);
 
 If glow is on, it first calls `updateGlow()`: two passes of `blur.frag` (horizontal into `glowTmp`, then vertical into `glow`). The glow is computed at draw time, not per step, so painting while paused glows straight away.
 
-Then it runs `displayProgram` with the screen as the target. Its texture inputs are the state, the trail, the current palette's lookup texture and the glow; `u_glow` is the glow strength (0 = off). It also passes, in device pixels:
+Then it runs `displayProgram` with the screen as the target. Its texture inputs are the smoothed picture (`shown`), the trail, the current palette's lookup texture and the glow; `u_glow` is the glow strength (0 = off). It also passes, in device pixels:
 - the on-screen cell size, `rule.cellSize(grid width) × zoom`;
 - the gap: only if the rule shows gaps, 1/12 of a cell (2 px at 24 px), growing with zoom; none under 6 px;
 - the pan offset and the canvas height;
@@ -405,7 +427,14 @@ Then it runs `displayProgram` with the screen as the target. Its texture inputs 
 
 ### Wiring input and the panel
 
-At the bottom, `main.ts` calls `setupInput(canvas, view, {...})` and `createUI(settings, view, stats, RULES, ruleHost, {...})`. The `{...}` objects are the callbacks: small functions such as `paint: (from, to, alive) => ...` that the other modules call when something happens. `ruleHost` is what rule controls may call (`regrid`, `loadCells`, and `setLook`, which Neural presets use to bring their own colours). Every GPU action goes through `safely()`, which shows any error on the page instead of failing silently.
+At the bottom, `main.ts` calls `setupInput(canvas, view, {...})` and `createUI(settings, view, stats, RULES, ruleHost, {...})`. The `{...}` objects are the callbacks: small functions such as `paint: (from, to, alive) => ...` that the other modules call when something happens. `ruleHost` is what rule controls may call (`regrid`, `loadCells`, and `setLook`, which Neural presets use to bring their own colours). The panel can also ask for `currentHash()`, `loadHash(hash)` and `screenshot()`. `createUI` returns `{ refresh }`, which `main.ts` calls after a link is applied, so the panel shows the new settings. Every GPU action goes through `safely()`, which shows any error on the page instead of failing silently.
+
+### Share links, presets and screenshots
+
+- `currentSnapshot()` collects everything a link carries: the rule, speed, brush size, look, and `rule.getSettings()`. Not the cells: a link would get far too long (a 512-wide grid is 150,000+ numbers).
+- `applySnapshot(s)` does it the other way round, in a careful order: the rule's own settings first (they may change the grid size), then `switchRule()` (fresh random grid, the rule's defaults), then speed, brush and look on top. It returns notes about skipped values.
+- `loadHash(hash)` decodes link text with `share.ts` and applies it. It's used three ways: at startup (a link someone opened), on the window's **`hashchange`** event (pasting a different link into the same tab changes only the part after `#`, which doesn't reload the page), and by the panel's **Load selected** (a saved preset stores the same text as a link).
+- `screenshot()` hides the brush preview, draws, and calls `canvas.toBlob()` straight away. A WebGL canvas only guarantees its picture until the browser shows it, so draw and copy must happen in the same go. The PNG is downloaded by clicking a temporary `<a download>` link, named like `neural-2026-12-17_23-15-02.png` (local time).
 
 ### CSS pixels vs device pixels
 
@@ -488,7 +517,8 @@ lil-gui builds a panel from a plain object. `gui.add(settings, 'stepsPerSecond',
 | Lenia settings | Grid width, Kernel radius, Growth centre (μ), Growth width (σ), Time step (dt), Brush type, Load Orbium |
 | Neural settings | Grid width, Show / hide editor `[E]` (the editor itself is a separate card, see section 10b) |
 | Brush | Size (cells) |
-| Look | Palette `[P]`, Trail length (steps), Glow strength, Glow size (cells). Reset to the rule's own look when you switch rules. |
+| Look | Palette `[P]`, Trail length (steps), Glow strength, Glow size (cells), Smoothing. Reset to the rule's own look when you switch rules. |
+| Presets & sharing | Name, Save current settings, My presets, Load selected, Delete selected, Copy share link, Screenshot `[S]` |
 | View | Zoom, Reset view `[0]`, Text size |
 | — | Show / hide help `[H]` |
 
@@ -497,6 +527,10 @@ lil-gui builds a panel from a plain object. `gui.add(settings, 'stepsPerSecond',
 **The Look controls** use `.listen()`, so they follow changes made elsewhere (a rule switch, a Neural preset), and call `actions.redraw()` on change, so a new palette or glow shows immediately, even while paused. The `P` key (`buttons.nextPalette`) steps to the next palette in the list and updates the dropdown.
 
 **The Rule dropdown** calls `actions.setRule(id)`. If that fails (the GPU can't run the rule), it puts the dropdown back to the previous rule.
+
+**Presets & sharing.** *Save current settings* stores `actions.currentHash()` under the typed name with `savePreset()` (same name = replace). *My presets* is a dropdown whose options change, so `updatePresetList()` rebuilds them with lil-gui's `.options()` (which returns a new controller; we keep the newest). *Copy share link* puts the page address plus `#` plus the settings on the clipboard with `navigator.clipboard.writeText()`; if the browser refuses (some do on plain `http`), a `prompt()` box shows the link to copy by hand. The ranges of Speed, Brush size and the Look sliders come from `SPEED_RANGE`, `BRUSH_RANGE` and `LOOK_RANGES`, the same numbers a link is clamped to.
+
+**Toasts.** `showToast(text, ms)` shows a short message at the bottom of the screen ("Link copied", "Saved preset", a list of skipped link values) that disappears by itself. `main.ts` uses it too.
 
 Every control has a **tooltip** (shown when you hover it), set with the small `tip()` helper through the HTML `title` attribute. Shortcut keys are written in the button labels.
 
@@ -514,7 +548,7 @@ A small HTML card (bottom left) that explains the current rule (its title, descr
 
 ### Keyboard shortcuts
 
-One `keydown` listener on the window looks up the key in a dict of handlers: Space, N, R, C, 0, P, H. It ignores keys while Ctrl/Alt/Cmd is held (browser shortcuts), while you're typing a number into a panel field, and while a dropdown has focus. It also removes focus from any panel button first; otherwise Space would press the focused button as well and pause twice.
+One `keydown` listener on the window looks up the key in a dict of handlers: Space, N, R, C, 0, P, S, H. It ignores keys while Ctrl/Alt/Cmd is held (browser shortcuts), while you're typing a number into a panel field, and while a dropdown has focus. It also removes focus from any panel button first; otherwise Space would press the focused button as well and pause twice.
 
 ---
 
@@ -529,12 +563,30 @@ A plain HTML card (top left), built by `createEditor(opts)` with `innerHTML` lik
 | Randomize weights + Symmetric | New random weights from −1 to 1. Symmetric: all corners equal, all edges equal (like every preset), which gives more regular patterns. |
 | Code box | A `<textarea>` between the fixed lines `float activation(float x) {` and `}`. Typing starts the 500 ms debounce timer; Ctrl+Enter compiles at once; Tab inserts two spaces instead of leaving the box. |
 | Status line | Green "✓ Compiled", grey "Typing…", or red: the error with your line number, plus "Still running the last version that worked." |
+| Start | How Randomize fills the grid: random values 0..1, or 0 and 1 cells (for Game of Life-style rules). |
 | Apply, Randomize grid | Compile now / restart the grid (same as `R`). |
 | × and the `E` key | Hide or show the card; the choice is remembered in `localStorage`. |
 
 **Visibility:** the card shows only while Neural is the active rule (`setActive(true)`) and the user hasn't closed it. Its own `keydown` listener handles `E` (only while Neural is active), with the same guards as `ui.ts`: not while typing in a box, not with Ctrl/Alt/Cmd.
 
 `refresh()` copies `state` back into the inputs after a preset or randomize, and recompiles so the status line is current.
+
+---
+
+## 10c. `src/share.ts`: share links and saved presets
+
+A share link looks like this (the part after `#` is the settings):
+
+```
+https://.../#rule=neural&speed=60&palette=Neon&smooth=0.85&w=0.68%2C-0.9%2C...&code=return%20abs(x)%3B
+```
+
+- **Why after `#`?** The part after `#` (the **hash**, or fragment) never goes to a server, and changing it doesn't reload the page. Our site is static, so everything happens in the browser anyway.
+- **`URLSearchParams`** is the browser's built-in `key=value&key=value` reader/writer, like Python's `urllib.parse.urlencode` / `parse_qs`. It escapes characters that mean something in a URL (`&`, `#`, `=`, `%`, line breaks), so activation code survives. It writes spaces as `+`; `encodeSnapshot` changes that to `%20`, which every program reads the same way.
+- **`Snapshot`**: `{ rule, stepsPerSecond, brushSize, look, ruleSettings }`. `encodeSnapshot(s)` writes the general keys (`rule`, `speed`, `brush`, `palette`, `trail`, `glow`, `glowSize`, `smooth`) and then the rule's own keys.
+- **`decodeSnapshot(hash, knownRules, defaultsFor)`** reads it back. It starts from the rule's defaults, so a link may leave keys out. Numbers are clamped to the slider ranges, unknown palettes and non-numbers are skipped, and each skip becomes a short note (shown in a toast). It returns `null` when the text holds no settings at all (an ordinary page load).
+- **Saved presets**: `loadSavedPresets()`, `savePreset(name, hash)`, `deletePreset(name)`. They live in `localStorage` under `nca.presets` as JSON: a list of `{ name, hash }`. Storing the same text as a link means one loader serves both.
+- **Safety note:** a Neural link carries GLSL code, which runs on the GPU of whoever opens it. The browser keeps shader code sandboxed (it can't read files or other pages), but a nasty loop could freeze the tab, after which the app rebuilds. The Copy share link tooltip mentions this.
 
 ---
 
@@ -619,7 +671,9 @@ Open the app with `?test=1` (for example `http://localhost:5173/?test=1`). `runG
 
 `readValues()` does the readback for all of them: copy into an RGBA8 buffer with `copy.frag`, `readPixelsRGBA`, keep the red channel as 0..1.
 
-`main.ts` shows the combined result (one line per rule) in a green or red box. `finally` blocks (same as Python's) free all GPU memory and the test context, even when a check returns early.
+- **`testShare`** (no GPU): every rule's settings, plus a Neural activation full of URL-special characters (`& # = + %`, spaces, line breaks, accents), go settings → link text → settings and must come back identical.
+
+`main.ts` shows the combined result (one line per check) in a green or red box. `finally` blocks (same as Python's) free all GPU memory and the test context, even when a check returns early.
 
 ---
 

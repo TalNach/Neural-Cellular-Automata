@@ -61,11 +61,44 @@ export interface Rule {
   /** Add this rule's own controls (sliders, presets) to its panel folder. */
   addControls(folder: GUI, host: RuleHost): void;
   /**
+   * The rule's own settings as text, for share links and saved presets,
+   * e.g. { cell: '24' }. Keys must not clash with the general ones in
+   * share.ts (rule, speed, brush, palette, trail, glow, glowSize, smooth).
+   */
+  getSettings(): Record<string, string>;
+  /**
+   * Apply settings from a link or preset (as made by getSettings). Unknown
+   * keys are ignored; out-of-range numbers are clamped. Called before the
+   * grid is rebuilt. Returns a short note for each value it had to reject.
+   */
+  setSettings(values: Record<string, string>): string[];
+  /**
    * Optional: called with true when this rule becomes the active one and
    * false when another rule takes over. For UI outside the panel folder
    * (the Neural rule's editor card).
    */
   setActive?(active: boolean): void;
+}
+
+/**
+ * Read a number setting from a link or preset, for setSettings.
+ * Returns undefined if the key is missing. A value that isn't a number adds
+ * a note to `problems` and returns undefined; one outside lo..hi is clamped.
+ */
+export function readNumber(
+  values: Record<string, string>,
+  key: string,
+  lo: number,
+  hi: number,
+  problems: string[],
+): number | undefined {
+  if (!(key in values)) return undefined;
+  const v = Number(values[key]);
+  if (values[key].trim() === '' || !Number.isFinite(v)) {
+    problems.push(`${key}: "${values[key]}" is not a number`);
+    return undefined;
+  }
+  return Math.min(hi, Math.max(lo, v));
 }
 
 /** Add a hover tooltip to a panel control (shared by ui.ts and the rules). */

@@ -1,4 +1,4 @@
-// The "look" of the simulation: colour palettes, fading trails and glow.
+// The "look" of the simulation: colour palettes, smoothing, fading trails and glow.
 // These only change how cells are DRAWN, never what the simulation does.
 //
 // A palette is a colour gradient from value 0 (empty cell, the background)
@@ -12,7 +12,19 @@ export interface Look {
   trailLength: number; // in steps; 0 = no trails
   glow: number; // glow strength; 0 = no glow
   glowSize: number; // glow radius in cells
+  smoothing: number; // 0 = off; up to 0.95 = very calm (hides step-to-step flicker)
 }
+
+/**
+ * Slider ranges for the look, shared by the panel (ui.ts) and by share
+ * links (share.ts), which clamp values from a link into these ranges.
+ */
+export const LOOK_RANGES: Record<Exclude<keyof Look, 'palette'>, [number, number]> = {
+  trailLength: [0, 60],
+  glow: [0, 2],
+  glowSize: [0.5, 10],
+  smoothing: [0, 0.95],
+};
 
 /** A colour stop: [position 0..1, '#rrggbb']. */
 type Stop = [number, string];

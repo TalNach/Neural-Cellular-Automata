@@ -4,9 +4,10 @@
 import { createGrid, randomize } from '../cpuLife';
 import { Program, r8Spec, runPass } from '../gl';
 import lifeSource from '../shaders/life.frag?raw';
-import { tip, type Rule } from './rule';
+import { readNumber, tip, type Rule } from './rule';
 
 const settings = { cellSize: 24 }; // CSS px per cell; the grid follows the window
+const CELL_SIZE_RANGE: [number, number] = [1, 64];
 
 let gl: WebGL2RenderingContext;
 let program: Program;
@@ -22,7 +23,7 @@ export const lifeRule: Rule = {
   defaults: {
     stepsPerSecond: 10,
     brushSize: 3,
-    look: { palette: 'Classic', trailLength: 0, glow: 0, glowSize: 1.5 },
+    look: { palette: 'Classic', trailLength: 0, glow: 0, glowSize: 1.5, smoothing: 0 },
   },
   showGaps: true,
   fixedGrid: false,
@@ -56,8 +57,18 @@ export const lifeRule: Rule = {
 
   addControls(folder, host) {
     tip(
-      folder.add(settings, 'cellSize', 1, 64, 1).name('Cell size (px)').onChange(() => host.regrid()),
+      folder.add(settings, 'cellSize', ...CELL_SIZE_RANGE, 1).name('Cell size (px)').onChange(() => host.regrid()),
       'Size of one cell on screen. Smaller cells = more cells. The current pattern is kept.',
     );
+  },
+
+  // Share links / presets: just the cell size, e.g. "cell=24".
+  getSettings: () => ({ cell: String(settings.cellSize) }),
+
+  setSettings(values) {
+    const problems: string[] = [];
+    const cell = readNumber(values, 'cell', ...CELL_SIZE_RANGE, problems);
+    if (cell !== undefined) settings.cellSize = Math.round(cell);
+    return problems;
   },
 };

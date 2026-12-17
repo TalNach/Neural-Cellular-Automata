@@ -9,10 +9,10 @@ What each stage of the project built, which files changed, and why. The newest s
 | 2 | Game of Life on the GPU (WebGL2) | Done |
 | 3 | Interaction: paint, zoom, pan, control panel | Done |
 | 4a | Lenia rule (and rule modules) | Done |
-| 4b | Visuals: palettes, trails, glow | Next |
-| 5 | Live "Neural" rule editor | Planned |
+| 4b | Visuals: palettes, trails, glow | Done |
+| 5 | Live "Neural" rule editor | Done |
 | 6 | Wallpaper mode | On hold |
-| 7 | Presets, URL sharing, screenshots | Planned |
+| 7 | Presets, URL sharing, screenshots (+ Smoothing against flicker) | Done |
 | 8–9 | AI rule generator; trained neural CA | Optional, later |
 
 ---
@@ -275,7 +275,56 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ---
 
+## Stage 7: Presets, share links, screenshots, and Smoothing
+
+**Commit:** (not committed yet).
+
+**Goal:** keep and share what you make: save named presets, copy a link that recreates all settings, and download a screenshot. Also, at your request, make Neural mode less "jumpy": many Neural rules flip cells between bright and dark on every step, which strobes at 60 steps/s.
+
+**Changes:**
+- **Added** `src/share.ts`:
+  - `encodeSnapshot` / `decodeSnapshot`: settings ↔ readable `key=value` text after `#` in the address (`URLSearchParams`). Missing keys use the rule's defaults; numbers are clamped to the slider ranges; bad values are skipped with a note;
+  - saved presets in `localStorage` (`nca.presets`): `loadSavedPresets`, `savePreset`, `deletePreset`. A preset stores the same text as a link.
+- **Added** `src/shaders/smooth.frag`: the smoothed picture, `mix(shown, cells, 1 − smoothing)` per cell after each step (an exponential moving average).
+- **Changed** `src/rules/rule.ts`: every rule now has `getSettings()` / `setSettings(values)` (its own settings as text keys, read back with clamping and notes); helper `readNumber()`.
+- **Changed** `src/rules/life.ts` (`cell`), `src/rules/lenia.ts` (`grid`, `R`, `mu`, `sigma`, `dt`, `lbrush`; slider ranges moved into `RANGES`), `src/rules/neural.ts` (`grid`, `w`, `code`, `start`, `preset`; a link's code is compiled and kept only if it compiles).
+- **Neural Start pattern:** `state.start` (`noise` or `binary`) with a **Start** dropdown in `src/editor.ts`. Presets set it; Randomize follows it. This fixes your earlier puzzle: typing the Game of Life weights and formula by hand didn't give Life, because the grid restarted from 0..1 noise, which never adds up to exactly 3.
+- **Changed** `src/look.ts`: `Look.smoothing`, and `LOOK_RANGES` (shared by the sliders and the link decoder). Each Neural preset has its own smoothing (Worms 0.85 … Game of Life 0); Life and Lenia default to 0.
+- **Changed** `src/main.ts`:
+  - display-only `shown` / `shownNext` buffers and `updateShown()`; the display, trails and glow read `shown`;
+  - `brushPass()` applies strokes to both the cells and `shown`, so painting shows at once even while paused;
+  - `currentSnapshot`, `applySnapshot`, `loadHash` (startup, `hashchange`, Load selected), `screenshot()`.
+- **Changed** `src/ui.ts`:
+  - **Smoothing** slider in Look;
+  - new **Presets & sharing** folder: Name, Save current settings, My presets, Load selected, Delete selected, Copy share link, Screenshot `[S]`;
+  - `S` key; `showToast()` messages; help card updated; `createUI` returns `{ refresh }`.
+- **Changed** `src/style.css`: `.toast`.
+- **Extended** `src/gpuTest.ts`: `testShare`, a settings → link → settings round trip for every rule, plus Neural code full of `& # = + %`, spaces, line breaks and accents.
+- **Docs:** `CODE_GUIDE.md`, `CODE_REFERENCE.md`, `NEURAL_GUIDE.md` (Start, section 5b on Smoothing, saving and sharing, troubleshooting), `CLAUDE.md`.
+
+**Choices made along the way (agreed before coding):**
+- Links carry **settings, not cells**: a 512-wide grid would be far too long for a link. Opening a link starts a fresh random grid.
+- Settings go after **`#`** as human-readable `key=value` pairs, so a link can be read and even edited by hand.
+- Bad link values are clamped or skipped, never fatal; a toast lists what was skipped.
+- A Neural link carries GLSL that runs on the opener's GPU. It's sandboxed by the browser, but a bad loop can freeze the tab (the app then rebuilds); the Copy share link tooltip says so.
+- **Flicker fix:** measured on the CPU first. For Worms the average per-step change of a cell is 0.37 (pure strobing). Averaging two steps only brought it to 0.11 and lost contrast; an exponential moving average with smoothing 0.85 brings it to 0.04 and keeps most of the contrast. It's display-only and per preset.
+- The screenshot is taken right after a fresh draw (no `preserveDrawingBuffer`, which would slow every frame), without the brush preview.
+
+**Checked:**
+- `npm run build` is clean.
+- `?test=1`: Life, Lenia, Neural PASS, and **Share PASS** (4 snapshots survive a round trip unchanged).
+- In headless Chrome:
+  - Worms with Smoothing 0.85 shows calm, solid worms; at 0 the same rule is speckled (screenshots compared);
+  - a stroke painted while paused appears at once with smoothing on;
+  - Copy share link puts a readable link on the clipboard and shows a toast; opening it in a fresh page restores rule, palette, glow, smoothing, speed, weights and code (including `& #` in the code), and the code compiles;
+  - Save current settings → switch to Lenia → Load selected brings everything back;
+  - pasting a Lenia link into the same tab applies it (`hashchange`): rule, speed, palette, R, μ, grid width;
+  - a broken link (`speed=abc`, unknown palette, 2 weights, bad code, `glow=99`) shows a toast listing each skipped value, clamps glow to 2, and keeps the previous working code;
+  - `S` downloads a 1600×900 PNG of the picture (thousands of colours, not blank) named like `neural-2026-12-17_23-15-02.png`.
+
+---
+
 ## Coming next
 
-- **Stage 7:** presets and sharing: save named presets, encode all settings in the URL so a link reproduces them, and a screenshot button. (Neural rules in a URL will be especially fun to share.)
 - **Stage 6 (on hold):** wallpaper mode, to be built into the project rather than through Lively. The options will be discussed when we get there.
+- **Optional later (Stages 8–9):** an AI rule generator that fills the Neural editor from a description, and a trained neural CA (Distill's "Growing Neural Cellular Automata").

@@ -10,6 +10,7 @@
 export interface EditorState {
   weights: number[]; // 9 numbers, row by row from the top-left; index 4 = the cell itself
   code: string; // the body of the activation function, as typed
+  start: 'noise' | 'binary'; // how Randomize grid (R) fills the grid
 }
 
 export interface EditorOptions {
@@ -78,6 +79,13 @@ export function createEditor(opts: EditorOptions): Editor {
       title="The body of the activation function, in GLSL. It recompiles half a second after you stop typing, or right away with Ctrl+Enter. Use decimal points: 1.0, not 1."></textarea>
     <pre class="editor-code-line">}</pre>
     <div class="editor-status" aria-live="polite"></div>
+    <label class="editor-row" title="How Randomize grid (R) fills the grid. Random values: every cell gets a value from 0 to 1 (most rules). 0 and 1 cells: 30% of cells at 1, the rest 0 (needed for Game of Life-style rules, which test for exact whole numbers).">
+      Start
+      <select class="editor-start">
+        <option value="noise">Random values (0 to 1)</option>
+        <option value="binary">0 and 1 cells</option>
+      </select>
+    </label>
     <div class="editor-row">
       <button class="editor-apply" title="Compile the activation now (same as Ctrl+Enter).">Apply  [Ctrl+Enter]</button>
       <button class="editor-grid" title="Restart the grid from random values (same as R).">Randomize grid  [R]</button>
@@ -90,6 +98,7 @@ export function createEditor(opts: EditorOptions): Editor {
   const symmetric = card.querySelector<HTMLInputElement>('.editor-symmetric')!;
   const codeBox = card.querySelector<HTMLTextAreaElement>('.editor-code')!;
   const status = card.querySelector<HTMLDivElement>('.editor-status')!;
+  const startSelect = card.querySelector<HTMLSelectElement>('.editor-start')!;
 
   // --- Weights: 9 number boxes in a 3x3 grid. Changes apply immediately
   // (the rule reads state.weights every step; no recompile needed). ---
@@ -151,6 +160,10 @@ export function createEditor(opts: EditorOptions): Editor {
     opts.randomizeWeights(symmetric.checked);
   });
   card.querySelector('.editor-apply')!.addEventListener('click', compileNow);
+  startSelect.addEventListener('change', () => {
+    state.start = startSelect.value === 'binary' ? 'binary' : 'noise';
+    startSelect.blur();
+  });
   card.querySelector('.editor-grid')!.addEventListener('click', () => opts.randomizeGrid());
   card.querySelector('.help-close')!.addEventListener('click', () => toggle());
 
@@ -179,6 +192,7 @@ export function createEditor(opts: EditorOptions): Editor {
     state.weights.forEach((w, i) => (weightInputs[i].value = String(w)));
     codeBox.value = state.code;
     presetSelect.value = opts.currentPreset();
+    startSelect.value = state.start;
     showStatus(opts.compile(state.code));
   }
   refresh();

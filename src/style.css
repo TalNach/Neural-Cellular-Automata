@@ -239,6 +239,24 @@ body .lil-gui {
   background: #3a0d0d;
 }
 
+/* Toast: a short message at the bottom centre (ui.ts showToast), e.g. "Link copied". */
+.toast {
+  position: fixed;
+  bottom: calc(16px * var(--ui-scale));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(90vw, calc(560px * var(--ui-scale)));
+  padding: calc(8px * var(--ui-scale)) calc(16px * var(--ui-scale));
+  background: rgba(20, 20, 24, 0.95);
+  color: #eee;
+  font: calc(14px * var(--ui-scale)) / 1.45 system-ui, sans-serif;
+  white-space: pre-wrap; /* keep the line breaks in lists of skipped settings */
+  border: 1px solid #555;
+  border-radius: calc(6px * var(--ui-scale));
+  z-index: 20;
+  pointer-events: none; /* never blocks the canvas */
+}
+
 /* Visible error box, so failures don't look like a silent black screen. */
 .error-box {
   position: fixed;
