@@ -226,7 +226,7 @@ The GitHub repo started as an empty Python (PyCharm) project with a placeholder 
 
 ## Stage 5: Neural rule and live rule editor
 
-**Commit:** not yet committed.
+**Commit:** `5c74055`, "Add Neural rule with live rule editor" (2026-12-17).
 
 **Goal:** a third rule in the style of Emergent Garden's neuralpatterns.io. Each step, every cell sums its 3×3 neighbourhood times 9 weights, then applies an activation function typed as GLSL, both edited live.
 
