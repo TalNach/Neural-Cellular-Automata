@@ -204,7 +204,7 @@ so a cell that dies stays lit and fades out over the next steps. `fade` is chose
 
 ## 5e. The Neural rule and the live editor (new in Stage 5)
 
-In the style of Emergent Garden's **neuralpatterns.io**. Each step, every cell does two things:
+In the style of Emergent Garden's **neuralpatterns.io**. (For how to *use* it, with examples and GLSL tips, see `NEURAL_GUIDE.md`.) Each step, every cell does two things:
 
 1. **Filter (a 3×3 convolution):** multiply the cell and its 8 neighbours by 9 **weights** and add them up into one number, `x`. It's the same idea as Lenia's kernel, but tiny, and the weights can be negative. In a neural network this would be one layer's weighted sum.
 2. **Activation:** a function turns `x` into the cell's new value, for example `return abs(x);`. The result is kept between 0 and 1. NaN ("not a number", from e.g. `sqrt(-1.0)`) and infinity become 0, so a bad formula can't black out the screen for good.

@@ -45,6 +45,7 @@ How to read the signatures: `name(param: type, other = default): ReturnType`. `v
 | `CODE_GUIDE.md` | Plain-language tour of the code and its concepts. |
 | `CODE_REFERENCE.md` | This file. |
 | `STAGES.md` | What each stage built and changed. |
+| `NEURAL_GUIDE.md` | User guide to Neural mode: how a step works, the editor, the presets, writing activations in GLSL, experiments, troubleshooting. |
 
 ---
 
